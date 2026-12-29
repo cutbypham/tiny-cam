@@ -2,14 +2,19 @@ package com.cutbypham.tinycam
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Outline
 import android.hardware.camera2.CaptureRequest
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
 import android.view.HapticFeedbackConstants
 import android.view.View
+import android.view.ViewOutlineProvider
+import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +43,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
     private lateinit var wbToggle: TextView
+    private lateinit var galleryButton: ImageView
     private lateinit var modeToggle: TextView
     private lateinit var flipButton: TextView
     private lateinit var shutterButton: View
@@ -52,6 +58,8 @@ class MainActivity : AppCompatActivity() {
     private var rawPipeline: RawToJpegPipeline? = null
     private var loadedLut: CubeLut? = null
     private var lutProcessor: LutSurfaceProcessor? = null
+    private var lastCapturedUri: Uri? = null
+    private var lastCapturedMime: String = "image/jpeg"
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -71,7 +79,19 @@ class MainActivity : AppCompatActivity() {
         previewView = findViewById(R.id.previewView)
         previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
         wbToggle = findViewById(R.id.wbToggle)
+        galleryButton = findViewById(R.id.galleryButton)
         modeToggle = findViewById(R.id.modeToggle)
+
+        galleryButton.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setOval(0, 0, view.width, view.height)
+            }
+        }
+        galleryButton.clipToOutline = true
+        galleryButton.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            openInTinyPhotos()
+        }
 
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         lockDaylightWb = prefs.getBoolean(KEY_LOCK_DAYLIGHT_WB, false)
@@ -254,6 +274,11 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                    outputFileResults.savedUri?.let { uri ->
+                        lastCapturedUri = uri
+                        lastCapturedMime = "image/jpeg"
+                        galleryButton.setImageURI(uri)
+                    }
                     Toast.makeText(this@MainActivity, "Saved $name", Toast.LENGTH_SHORT).show()
                 }
 
@@ -301,6 +326,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openInTinyPhotos() {
+        val uri = lastCapturedUri
+        if (uri != null) {
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, lastCapturedMime)
+                setPackage(TINY_PHOTOS_PKG)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (viewIntent.resolveActivity(packageManager) != null) {
+                startActivity(viewIntent)
+                return
+            }
+            val fallback = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, lastCapturedMime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            if (fallback.resolveActivity(packageManager) != null) {
+                startActivity(fallback)
+                return
+            }
+        }
+        val launch = packageManager.getLaunchIntentForPackage(TINY_PHOTOS_PKG)
+        if (launch != null) {
+            startActivity(launch)
+        } else {
+            Toast.makeText(this, "tiny-photos not installed", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun updateShutterStyle(recording: Boolean = activeRecorder != null) {
         val resId = when {
             recording -> R.drawable.shutter_video_recording
@@ -328,5 +382,6 @@ class MainActivity : AppCompatActivity() {
         private const val NAME_FMT = "yyyyMMdd_HHmmss"
         private const val PREFS_NAME = "tinycam_prefs"
         private const val KEY_LOCK_DAYLIGHT_WB = "lock_daylight_wb"
+        private const val TINY_PHOTOS_PKG = "com.cutbypham.tinyphotos"
     }
 }
