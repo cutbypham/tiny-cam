@@ -177,7 +177,10 @@ class RawToJpegPipeline(
         }
         val kinds = intArrayOf(p00, p01, p10, p11)
 
-        val gSamples = FloatArray((width / 16) * (height / 16) + 1)
+        val maxSamples = (width / 16) * (height / 16) + 1
+        val rSamples = FloatArray(maxSamples)
+        val gSamples = FloatArray(maxSamples)
+        val bSamples = FloatArray(maxSamples)
         var sCount = 0
         var sumR = 0.0; var sumG = 0.0; var sumB = 0.0; var colorCount = 0
         val blIsZero = blackLevel.all { it <= 0f }
@@ -193,35 +196,54 @@ class RawToJpegPipeline(
                 val v2 = max(0f, (((rawBytes[b1].toInt() and 0xFF) or ((rawBytes[b1 + 1].toInt() and 0xFF) shl 8)) - blackLevel[2]) * invRange)
                 val v3 = max(0f, (((rawBytes[b1 + 2].toInt() and 0xFF) or ((rawBytes[b1 + 3].toInt() and 0xFF) shl 8)) - blackLevel[3]) * invRange)
                 val vals = floatArrayOf(v0, v1, v2, v3)
-                var gAvg = 0f
+                var rVal = 0f; var gAvg = 0f; var bVal = 0f
                 for (i in 0..3) {
                     when (kinds[i]) {
-                        0 -> sumR += vals[i]
+                        0 -> { sumR += vals[i]; rVal = vals[i] }
                         1 -> { sumG += vals[i] * 0.5; gAvg += vals[i] * 0.5f }
-                        2 -> sumB += vals[i]
+                        2 -> { sumB += vals[i]; bVal = vals[i] }
                     }
                 }
-                if (sCount < gSamples.size) gSamples[sCount++] = gAvg
+                if (sCount < maxSamples) {
+                    rSamples[sCount] = rVal
+                    gSamples[sCount] = gAvg
+                    bSamples[sCount] = bVal
+                    sCount++
+                }
                 colorCount++
             }
         }
 
         // If HAL reports both static & dynamic black level as 0 (e.g. Samsung S8 SCV36),
-        // estimate the hidden black pedestal from the darkest 0.5% of green pixels so shadows aren't milky grey.
+        // estimate the hidden black pedestal PER CHANNEL (R/G/B) from the darkest 0.5% so
+        // R/B never clip to 0 and turn green.
         val effectiveBl = blackLevel.clone()
-        var estBlackNorm = 0f
+        var estBlackG = 0f
         val evGain = if (sCount > 16) {
+            rSamples.sort(0, sCount)
             gSamples.sort(0, sCount)
-            val p005 = gSamples[(sCount / 200).coerceAtLeast(0)]
+            bSamples.sort(0, sCount)
+            val idx005 = (sCount / 200).coerceAtLeast(0)
             if (blIsZero) {
-                estBlackNorm = p005.coerceIn(0f, 0.06f)
-                val blCounts = estBlackNorm * whiteLevel
-                for (i in 0..3) effectiveBl[i] = blCounts
+                val blR = rSamples[idx005].coerceIn(0f, 0.06f)
+                val blG = gSamples[idx005].coerceIn(0f, 0.06f)
+                val blB = bSamples[idx005].coerceIn(0f, 0.06f)
+                estBlackG = blG
+                for (i in 0..3) {
+                    effectiveBl[i] = when (kinds[i]) {
+                        0 -> blR * whiteLevel
+                        1 -> blG * whiteLevel
+                        else -> blB * whiteLevel
+                    }
+                }
+                // Adjust channel sums for accurate Grey-World fallback if needed
+                sumR = max(0.0, sumR - blR * colorCount)
+                sumG = max(0.0, sumG - blG * colorCount)
+                sumB = max(0.0, sumB - blB * colorCount)
             }
-            val median = max(gSamples[sCount / 2] - estBlackNorm, 0.015f)
-            val p01 = gSamples[(sCount / 100).coerceAtLeast(0)]
+            val median = max(gSamples[sCount / 2] - estBlackG, 0.015f)
             val gain = (0.18f / median).coerceIn(1.0f, 10.0f)
-            Log.i(TAG, "RAW stats: p005=$p005 p01=$p01 p50=$median estBl=${effectiveBl[0]} evGain=$gain")
+            Log.i(TAG, "RAW stats: p50=$median estBl=${effectiveBl.joinToString("/")} evGain=$gain")
             gain
         } else {
             3.2f
