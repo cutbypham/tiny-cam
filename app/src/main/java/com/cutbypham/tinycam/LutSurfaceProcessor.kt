@@ -76,12 +76,9 @@ class LutSurfaceProcessor(
         .apply { put(QUAD_TEX_COORDS).position(0) }
 
     init {
-        val ready = CountDownLatch(1)
-        glHandler.post {
-            initGl()
-            ready.countDown()
-        }
-        ready.await(3, TimeUnit.SECONDS)
+        // Non-blocking: glHandler is a single FIFO thread, so setPreviewSurface() and
+        // createCameraInputSurface() automatically execute strictly after initGl().
+        glHandler.post { initGl() }
     }
 
     /** Creates or reconfigures the camera input Surface at the given resolution. */
