@@ -85,6 +85,8 @@ class MainActivity : AppCompatActivity() {
     private var sensorOrientation = 90
 
     private var isVideoMode = false
+    private var isHoldRecording = false
+    private var holdTriggered = false
     private var lockDaylightWb = false
     private var flashMode = FLASH_OFF
     private var hasFlash = false
@@ -93,6 +95,18 @@ class MainActivity : AppCompatActivity() {
     private var activeRecorder: HevcUnprocessedRecorder? = null
     private var rawPipeline: RawToJpegPipeline? = null
     private val uiHandler = Handler(android.os.Looper.getMainLooper())
+    private val holdRecordRunnable = Runnable {
+        if (!isVideoMode && activeRecorder == null) {
+            holdTriggered = true
+            isHoldRecording = true
+            shutterButton.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            toggleVideo()
+            if (activeRecorder == null) {
+                isHoldRecording = false
+                holdTriggered = false
+            }
+        }
+    }
     private var recordingStartMs = 0L
     private val timerRunnable = object : Runnable {
         override fun run() {
@@ -226,6 +240,7 @@ class MainActivity : AppCompatActivity() {
         shutterButton.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 android.view.MotionEvent.ACTION_DOWN -> {
+                    holdTriggered = false
                     v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     v.animate().cancel()
                     v.animate()
@@ -234,8 +249,19 @@ class MainActivity : AppCompatActivity() {
                         .alpha(0.85f)
                         .setDuration(45)
                         .start()
+                    if (!isVideoMode && activeRecorder == null) {
+                        uiHandler.removeCallbacks(holdRecordRunnable)
+                        uiHandler.postDelayed(holdRecordRunnable, HOLD_RECORD_DELAY_MS)
+                    }
+                    false
                 }
                 android.view.MotionEvent.ACTION_CANCEL -> {
+                    uiHandler.removeCallbacks(holdRecordRunnable)
+                    if (isHoldRecording) {
+                        isHoldRecording = false
+                        holdTriggered = false
+                        stopActiveRecording()
+                    }
                     v.animate().cancel()
                     v.animate()
                         .scaleX(1f)
@@ -243,8 +269,10 @@ class MainActivity : AppCompatActivity() {
                         .alpha(1f)
                         .setDuration(110)
                         .start()
+                    false
                 }
                 android.view.MotionEvent.ACTION_UP -> {
+                    uiHandler.removeCallbacks(holdRecordRunnable)
                     v.animate().cancel()
                     v.animate()
                         .scaleX(1f)
@@ -253,9 +281,17 @@ class MainActivity : AppCompatActivity() {
                         .setDuration(140)
                         .setInterpolator(OvershootInterpolator(2.2f))
                         .start()
+                    if (isHoldRecording || holdTriggered) {
+                        isHoldRecording = false
+                        holdTriggered = false
+                        stopActiveRecording()
+                        true // consume so onClick doesn't snap a photo on release
+                    } else {
+                        false
+                    }
                 }
+                else -> false
             }
-            false
         }
 
         shutterButton.setOnClickListener {
@@ -883,5 +919,6 @@ class MainActivity : AppCompatActivity() {
         private const val FLASH_OFF = 0
         private const val FLASH_ON = 1
         private const val FLASH_TORCH = 2
+        private const val HOLD_RECORD_DELAY_MS = 280L
     }
 }
