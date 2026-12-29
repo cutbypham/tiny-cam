@@ -1,51 +1,52 @@
 package com.cutbypham.tinycam
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.ImageFormat
 import android.graphics.Outline
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.media.Image
+import android.media.ImageReader
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
 import android.provider.MediaStore
 import android.util.Log
+import android.util.Size
 import android.view.HapticFeedbackConstants
 import android.view.OrientationEventListener
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.camera2.interop.Camera2CameraControl
-import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.CaptureRequestOptions
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-import androidx.camera.core.AspectRatio
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.Preview
-import androidx.camera.core.UseCaseGroup
-import androidx.camera.core.resolutionselector.AspectRatioStrategy
-import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.resolutionselector.ResolutionStrategy
-import android.util.Size
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var previewView: PreviewView
+    private lateinit var previewSurface: SurfaceView
     private lateinit var wbToggle: TextView
     private lateinit var galleryButton: ImageView
     private lateinit var modeToggle: TextView
@@ -53,25 +54,42 @@ class MainActivity : AppCompatActivity() {
     private lateinit var shutterButton: View
     private lateinit var statusText: TextView
 
-    private var lensFacing = CameraSelector.LENS_FACING_BACK
+    private lateinit var cameraManager: CameraManager
+    private var cameraThread: HandlerThread? = null
+    private var cameraHandler: Handler? = null
+
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var previewRequestBuilder: CaptureRequest.Builder? = null
+    private var cameraCharacteristics: CameraCharacteristics? = null
+    private var cameraInputSurface: Surface? = null
+    private var photoReader: ImageReader? = null
+    private var usingRawCapture = false
+    private var activeLensFacing = CameraCharacteristics.LENS_FACING_BACK
+    private var streamSize = Size(2560, 1920)
+    private var sensorOrientation = 90
+
     private var isVideoMode = false
     private var lockDaylightWb = false
-    private var boundCamera: Camera? = null
-    private var imageCapture: ImageCapture? = null
+    private var deviceOrientationDeg = 0
+    private var orientationListener: OrientationEventListener? = null
     private var activeRecorder: HevcUnprocessedRecorder? = null
     private var rawPipeline: RawToJpegPipeline? = null
     private var loadedLut: CubeLut? = null
     private var lutProcessor: LutSurfaceProcessor? = null
     private var lastCapturedUri: Uri? = null
     private var lastCapturedMime: String = "image/jpeg"
-    private var deviceOrientationDeg = 0
-    private var orientationListener: OrientationEventListener? = null
+    private var pendingCaptureCount = 0
+
+    // Match RAW Image timestamps with TotalCaptureResult metadata
+    private val pendingRawResults = ConcurrentHashMap<Long, TotalCaptureResult>()
+    private val pendingRawImages = ConcurrentHashMap<Long, Image>()
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
         if (granted[Manifest.permission.CAMERA] == true) {
-            startCamera()
+            openCameraIfReady()
         } else {
             Toast.makeText(this, "Camera permission required", Toast.LENGTH_LONG).show()
             finish()
@@ -82,11 +100,29 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        previewView = findViewById(R.id.previewView)
-        previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+        cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        previewSurface = findViewById(R.id.previewSurface)
         wbToggle = findViewById(R.id.wbToggle)
         galleryButton = findViewById(R.id.galleryButton)
         modeToggle = findViewById(R.id.modeToggle)
+        flipButton = findViewById(R.id.flipButton)
+        shutterButton = findViewById(R.id.shutterButton)
+        statusText = findViewById(R.id.statusText)
+
+        // Exact 3:4 portrait open-gate viewfinder frame
+        previewSurface.post {
+            val w = (previewSurface.parent as View).width
+            if (w > 0) {
+                val lp = previewSurface.layoutParams
+                lp.width = w
+                lp.height = (w * 4) / 3
+                previewSurface.layoutParams = lp
+            }
+        }
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        lockDaylightWb = prefs.getBoolean(KEY_LOCK_DAYLIGHT_WB, false)
+        wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
 
         galleryButton.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
@@ -99,13 +135,6 @@ class MainActivity : AppCompatActivity() {
             openInTinyPhotos()
         }
 
-        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        lockDaylightWb = prefs.getBoolean(KEY_LOCK_DAYLIGHT_WB, false)
-        wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
-        flipButton = findViewById(R.id.flipButton)
-        shutterButton = findViewById(R.id.shutterButton)
-        statusText = findViewById(R.id.statusText)
-
         loadedLut = runCatching {
             CubeLut.fromAsset(this, "luts/cbp_natural_android_srgb_33.cube")
         }.onFailure {
@@ -114,9 +143,11 @@ class MainActivity : AppCompatActivity() {
         lutProcessor = LutSurfaceProcessor(loadedLut).also {
             it.lutEnabled = loadedLut != null
         }
+
         rawPipeline = RawToJpegPipeline(
             context = this,
             onQueueChanged = { pending ->
+                pendingCaptureCount = pending
                 runOnUiThread {
                     if (activeRecorder == null) {
                         statusText.text = if (pending > 0) "DEV $pending" else ""
@@ -125,7 +156,8 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onSaved = { _ ->
-                // Silent save: gallery thumbnail + haptic tick already confirm capture.
+                // Silent save; gallery thumbnail is updated directly from latest file if needed.
+                updateLatestThumbnail()
             }
         ).also { it.resumePending() }
 
@@ -134,7 +166,7 @@ class MainActivity : AppCompatActivity() {
             lockDaylightWb = !lockDaylightWb
             prefs.edit().putBoolean(KEY_LOCK_DAYLIGHT_WB, lockDaylightWb).apply()
             wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
-            applyWbSetting()
+            updateRepeatingRequest()
         }
 
         modeToggle.setOnClickListener {
@@ -148,12 +180,13 @@ class MainActivity : AppCompatActivity() {
         flipButton.setOnClickListener {
             if (activeRecorder != null) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
-                CameraSelector.LENS_FACING_FRONT
+            activeLensFacing = if (activeLensFacing == CameraCharacteristics.LENS_FACING_BACK) {
+                CameraCharacteristics.LENS_FACING_FRONT
             } else {
-                CameraSelector.LENS_FACING_BACK
+                CameraCharacteristics.LENS_FACING_BACK
             }
-            startCamera()
+            closeCamera()
+            openCameraIfReady()
         }
 
         shutterButton.setOnClickListener {
@@ -166,42 +199,76 @@ class MainActivity : AppCompatActivity() {
             if (isVideoMode) toggleVideo() else takePhoto()
         }
 
-        requestPermissionsAndStart()
+        previewSurface.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                val frame = holder.surfaceFrame
+                lutProcessor?.setPreviewSurface(holder.surface, frame.width(), frame.height())
+                openCameraIfReady()
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                lutProcessor?.setPreviewSurface(holder.surface, width, height)
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                lutProcessor?.setPreviewSurface(null, 0, 0)
+            }
+        })
 
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
-                val snapped = when {
-                    orientation in 45..134 -> 90   // landscape right (top pointing right)
-                    orientation in 135..224 -> 180 // upside down
-                    orientation in 225..314 -> 270 // landscape left (top pointing left)
-                    else -> 0                      // portrait
-                }
-                if (snapped != deviceOrientationDeg) {
-                    deviceOrientationDeg = snapped
-                    val targetRot = when (snapped) {
-                        90 -> Surface.ROTATION_270
-                        180 -> Surface.ROTATION_180
-                        270 -> Surface.ROTATION_90
-                        else -> Surface.ROTATION_0
-                    }
-                    imageCapture?.targetRotation = targetRot
+                deviceOrientationDeg = when {
+                    orientation in 45..134 -> 90
+                    orientation in 135..224 -> 180
+                    orientation in 225..314 -> 270
+                    else -> 0
                 }
             }
         }
+
+        updateLatestThumbnail()
     }
 
     override fun onResume() {
         super.onResume()
+        startCameraThread()
         orientationListener?.enable()
+        requestPermissionsAndOpen()
     }
 
     override fun onPause() {
         orientationListener?.disable()
+        stopActiveRecording()
+        closeCamera()
+        stopCameraThread()
         super.onPause()
     }
 
-    private fun requestPermissionsAndStart() {
+    override fun onDestroy() {
+        stopActiveRecording()
+        closeCamera()
+        rawPipeline?.shutdown()
+        rawPipeline = null
+        lutProcessor?.release()
+        lutProcessor = null
+        super.onDestroy()
+    }
+
+    private fun startCameraThread() {
+        if (cameraThread != null) return
+        cameraThread = HandlerThread("TinyCam-Cam2").apply { start() }
+        cameraHandler = Handler(cameraThread!!.looper)
+    }
+
+    private fun stopCameraThread() {
+        cameraThread?.quitSafely()
+        runCatching { cameraThread?.join(500) }
+        cameraThread = null
+        cameraHandler = null
+    }
+
+    private fun requestPermissionsAndOpen() {
         val perms = mutableListOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
             perms.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -209,153 +276,217 @@ class MainActivity : AppCompatActivity() {
         val missing = perms.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-        if (missing.isEmpty()) startCamera() else permissionLauncher.launch(missing.toTypedArray())
+        if (missing.isEmpty()) openCameraIfReady() else permissionLauncher.launch(missing.toTypedArray())
     }
 
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun applyGentleDefaults(ext: Camera2Interop.Extender<*>) {
-        // Reduce OEM over-sharpening and heavy noise smoothing where supported.
-        ext.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
-        ext.setCaptureRequestOption(
-            CaptureRequest.NOISE_REDUCTION_MODE,
-            CaptureRequest.NOISE_REDUCTION_MODE_FAST
+    @SuppressLint("MissingPermission")
+    private fun openCameraIfReady() {
+        if (cameraDevice != null) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        val handler = cameraHandler ?: return
+
+        val cameraId = findCameraId(activeLensFacing) ?: return
+        val chars = cameraManager.getCameraCharacteristics(cameraId)
+        cameraCharacteristics = chars
+        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+        val stSizes = map.getOutputSizes(SurfaceTexture::class.java) ?: return
+        streamSize = chooseOpenGateVideoSize(stSizes)
+
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        val supportsRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+        val rawSizes = if (supportsRaw) map.getOutputSizes(ImageFormat.RAW_SENSOR) else null
+        usingRawCapture = !rawSizes.isNullOrEmpty()
+
+        photoReader?.close()
+        photoReader = if (usingRawCapture) {
+            val rawSize = rawSizes!!.maxByOrNull { it.width * it.height }!!
+            ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 4).apply {
+                setOnImageAvailableListener({ reader ->
+                    val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
+                    onRawImageReady(img)
+                }, handler)
+            }
+        } else {
+            val jpegSizes = map.getOutputSizes(ImageFormat.JPEG) ?: arrayOf(Size(1920, 1440))
+            val bestJpeg = chooseBest4x3Size(jpegSizes)
+            ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 2).apply {
+                setOnImageAvailableListener({ reader ->
+                    val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
+                    saveJpegImage(img)
+                }, handler)
+            }
+        }
+
+        cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+            override fun onOpened(device: CameraDevice) {
+                cameraDevice = device
+                createCaptureSession(device)
+            }
+
+            override fun onDisconnected(device: CameraDevice) {
+                device.close()
+                if (cameraDevice === device) cameraDevice = null
+            }
+
+            override fun onError(device: CameraDevice, error: Int) {
+                Log.e(TAG, "CameraDevice error: $error")
+                device.close()
+                if (cameraDevice === device) cameraDevice = null
+            }
+        }, handler)
+    }
+
+    private fun createCaptureSession(device: CameraDevice) {
+        val processor = lutProcessor ?: return
+        val reader = photoReader ?: return
+        val handler = cameraHandler ?: return
+
+        val inSurface = processor.createCameraInputSurface(streamSize.width, streamSize.height)
+        cameraInputSurface = inSurface
+
+        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(inSurface)
+            applyCommonParams(this)
+        }
+        previewRequestBuilder = builder
+
+        @Suppress("DEPRECATION")
+        device.createCaptureSession(
+            listOf(inSurface, reader.surface),
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (cameraDevice == null) return
+                    captureSession = session
+                    updateRepeatingRequest()
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    Log.e(TAG, "CaptureSession configure failed for ${streamSize.width}x${streamSize.height}")
+                }
+            },
+            handler
         )
-        ext.setCaptureRequestOption(
+    }
+
+    private fun applyCommonParams(builder: CaptureRequest.Builder) {
+        builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        builder.set(
             CaptureRequest.CONTROL_AWB_MODE,
             if (lockDaylightWb) CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
             else CaptureRequest.CONTROL_AWB_MODE_AUTO
         )
-    }
+        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
 
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun applyWbSetting() {
-        val cam = boundCamera ?: return
-        val mode = if (lockDaylightWb) {
-            CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
-        } else {
-            CaptureRequest.CONTROL_AWB_MODE_AUTO
+        val chars = cameraCharacteristics ?: return
+        val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+        val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        if (step > 0f && range != null) {
+            val target = (-0.3f / step).toInt().coerceIn(range.lower, range.upper)
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, target)
         }
-        val opts = CaptureRequestOptions.Builder()
-            .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, mode)
-            .build()
-        Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(opts)
     }
 
-    private fun startCamera() {
-        val providerFuture = ProcessCameraProvider.getInstance(this)
-        providerFuture.addListener({
-            val provider = providerFuture.get()
-            val openGatePreviewSelector = ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                .setResolutionStrategy(
-                    ResolutionStrategy(
-                        Size(2560, 1920),
-                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                    )
-                )
-                .build()
-            val openGatePhotoSelector = ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
-                .build()
-
-            val previewBuilder = Preview.Builder()
-                .setResolutionSelector(openGatePreviewSelector)
-            applyGentleDefaults(Camera2Interop.Extender(previewBuilder))
-            val preview = previewBuilder.build().also {
-                it.setSurfaceProvider(previewView.surfaceProvider)
-            }
-
-            val imageBuilder = ImageCapture.Builder()
-                .setResolutionSelector(openGatePhotoSelector)
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-            applyGentleDefaults(Camera2Interop.Extender(imageBuilder))
-            imageCapture = imageBuilder.build()
-
-            val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
-            val useCaseGroupBuilder = UseCaseGroup.Builder()
-                .addUseCase(preview)
-                .addUseCase(imageCapture!!)
-            lutProcessor?.let { useCaseGroupBuilder.addEffect(it.createCameraEffect()) }
-
-            provider.unbindAll()
-            val camera = provider.bindToLifecycle(
-                this,
-                selector,
-                useCaseGroupBuilder.build()
-            )
-            boundCamera = camera
-
-            // Apply subtle -0.3 EV highlight protection when supported.
-            val evState = camera.cameraInfo.exposureState
-            if (evState.isExposureCompensationSupported) {
-                val step = evState.exposureCompensationStep.toFloat()
-                if (step > 0f) {
-                    val target = (-0.3f / step).toInt()
-                        .coerceIn(evState.exposureCompensationRange.lower, evState.exposureCompensationRange.upper)
-                    camera.cameraControl.setExposureCompensationIndex(target)
-                }
-            }
-        }, ContextCompat.getMainExecutor(this))
+    private fun updateRepeatingRequest() {
+        val session = captureSession ?: return
+        val builder = previewRequestBuilder ?: return
+        val handler = cameraHandler ?: return
+        applyCommonParams(builder)
+        runCatching { session.setRepeatingRequest(builder.build(), null, handler) }
     }
 
     private fun takePhoto() {
-        val capture = imageCapture ?: return
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val reader = photoReader ?: return
+        val handler = cameraHandler ?: return
+
+        val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            addTarget(reader.surface)
+            applyCommonParams(this)
+            if (!usingRawCapture) {
+                set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, computeJpegRotation())
+            }
+        }
+
+        if (usingRawCapture) {
+            session.capture(captureBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                    val img = pendingRawImages.remove(ts)
+                    if (img != null) {
+                        submitRaw(img, result)
+                    } else {
+                        pendingRawResults[ts] = result
+                    }
+                }
+            }, handler)
+        } else {
+            session.capture(captureBuilder.build(), null, handler)
+        }
+    }
+
+    private fun onRawImageReady(image: Image) {
+        val ts = image.timestamp
+        val result = pendingRawResults.remove(ts)
+        if (result != null) {
+            submitRaw(image, result)
+        } else {
+            pendingRawImages[ts] = image
+        }
+    }
+
+    private fun submitRaw(image: Image, result: TotalCaptureResult) {
+        val chars = cameraCharacteristics ?: run { image.close(); return }
+        val rot = computeJpegRotation()
+        rawPipeline?.submit(image, chars, result, rot)
+    }
+
+    private fun saveJpegImage(image: Image) {
+        val buf = image.planes[0].buffer
+        val bytes = ByteArray(buf.remaining())
+        buf.get(bytes)
+        image.close()
+
         val name = "TC_${SimpleDateFormat(NAME_FMT, Locale.US).format(System.currentTimeMillis())}.jpg"
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TinyCam")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
-        val output = ImageCapture.OutputFileOptions.Builder(
-            contentResolver,
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            values
-        ).build()
-
-        capture.takePicture(
-            output,
-            ContextCompat.getMainExecutor(this),
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    outputFileResults.savedUri?.let { uri ->
-                        lastCapturedUri = uri
-                        lastCapturedMime = "image/jpeg"
-                        galleryButton.setImageURI(uri)
-                    }
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    Toast.makeText(this@MainActivity, "Capture failed", Toast.LENGTH_SHORT).show()
-                    Log.e(TAG, "Photo capture error", exception)
-                }
-            }
-        )
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
+        contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            contentResolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+        }
+        lastCapturedUri = uri
+        lastCapturedMime = "image/jpeg"
+        runOnUiThread { galleryButton.setImageURI(uri) }
     }
 
     private fun toggleVideo() {
         val processor = lutProcessor ?: return
-        val existing = activeRecorder
-        if (existing != null) {
-            processor.detachRecordingSurface()
-            existing.stop()
-            activeRecorder = null
-            statusText.visibility = View.GONE
-            updateShutterStyle(recording = false)
+        if (activeRecorder != null) {
+            stopActiveRecording()
             return
         }
 
-        // rawTexMatrix already delivers the image upright in portrait (3:4), so swap
-        // sensor landscape dims (1600x1200) -> portrait (1200x1600) with rotation=0
-        val rawW = (processor.lastInputWidth / 2) * 2
-        val rawH = (processor.lastInputHeight / 2) * 2
-        val sensorRot = boundCamera?.cameraInfo?.sensorRotationDegrees ?: 90
-        val isPortraitSensor = (sensorRot == 90 || sensorRot == 270)
-        val w = if (isPortraitSensor) minOf(rawW, rawH) else maxOf(rawW, rawH)
-        val h = if (isPortraitSensor) maxOf(rawW, rawH) else minOf(rawW, rawH)
-        val videoOrientationHint = when (deviceOrientationDeg) {
+        // Native upright 3:4 portrait dimensions (e.g. 1920x2560) with rotation=0 when held upright
+        val isPortraitSensor = (sensorOrientation == 90 || sensorOrientation == 270)
+        val w = if (isPortraitSensor) minOf(streamSize.width, streamSize.height) else maxOf(streamSize.width, streamSize.height)
+        val h = if (isPortraitSensor) maxOf(streamSize.width, streamSize.height) else minOf(streamSize.width, streamSize.height)
+        val videoHint = when (deviceOrientationDeg) {
             90 -> 90
             180 -> 180
             270 -> 270
@@ -367,7 +498,7 @@ class MainActivity : AppCompatActivity() {
             h,
             fps = 30,
             bitrate = 45_000_000,
-            orientationHint = videoOrientationHint
+            orientationHint = videoHint
         )
         try {
             val encSurface = recorder.start { err ->
@@ -378,13 +509,87 @@ class MainActivity : AppCompatActivity() {
             }
             processor.attachRecordingSurface(encSurface, w, h)
             activeRecorder = recorder
-            statusText.text = "REC · HEVC"
+            statusText.text = "REC · ${w}x${h}"
             statusText.visibility = View.VISIBLE
             updateShutterStyle(recording = true)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to start HEVC recorder", t)
             recorder.stop()
             Toast.makeText(this, "Failed to start video", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun stopActiveRecording() {
+        val existing = activeRecorder ?: return
+        lutProcessor?.detachRecordingSurface()
+        existing.stop()
+        activeRecorder = null
+        runOnUiThread {
+            statusText.text = if (pendingCaptureCount > 0) "DEV $pendingCaptureCount" else ""
+            statusText.visibility = if (pendingCaptureCount > 0) View.VISIBLE else View.GONE
+            updateShutterStyle(recording = false)
+        }
+    }
+
+    private fun closeCamera() {
+        runCatching { captureSession?.close() }
+        captureSession = null
+        runCatching { cameraDevice?.close() }
+        cameraDevice = null
+        runCatching { photoReader?.close() }
+        photoReader = null
+        cameraInputSurface = null
+        pendingRawImages.values.forEach { runCatching { it.close() } }
+        pendingRawImages.clear()
+        pendingRawResults.clear()
+    }
+
+    private fun findCameraId(facing: Int): String? {
+        return cameraManager.cameraIdList.firstOrNull { id ->
+            cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == facing
+        }
+    }
+
+    private fun chooseOpenGateVideoSize(sizes: Array<Size>): Size {
+        val fourByThree = sizes.filter { s ->
+            val ratio = s.width.toDouble() / s.height.toDouble()
+            abs(ratio - (4.0 / 3.0)) < 0.03
+        }
+        val exact = fourByThree.firstOrNull { it.width == 2560 && it.height == 1920 }
+        if (exact != null) return exact
+        return fourByThree.filter { it.width <= 2560 }.maxByOrNull { it.width * it.height }
+            ?: fourByThree.maxByOrNull { it.width * it.height }
+            ?: Size(1600, 1200)
+    }
+
+    private fun chooseBest4x3Size(sizes: Array<Size>): Size {
+        return sizes.filter { s ->
+            abs(s.width.toDouble() / s.height.toDouble() - (4.0 / 3.0)) < 0.03
+        }.maxByOrNull { it.width * it.height } ?: sizes.maxBy { it.width * it.height }
+    }
+
+    private fun computeJpegRotation(): Int {
+        val sign = if (activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT) -1 else 1
+        return (sensorOrientation + deviceOrientationDeg * sign + 360) % 360
+    }
+
+    private fun updateLatestThumbnail() {
+        val projection = arrayOf(MediaStore.Images.Media._ID)
+        val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
+        val sel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+        } else null
+        val args = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) arrayOf("%TinyCam%") else null
+        runCatching {
+            contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, sel, args, sort)?.use { c ->
+                if (c.moveToFirst()) {
+                    val id = c.getLong(0)
+                    val uri = Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toString())
+                    lastCapturedUri = uri
+                    lastCapturedMime = "image/jpeg"
+                    runOnUiThread { galleryButton.setImageURI(uri) }
+                }
+            }
         }
     }
 
@@ -398,14 +603,6 @@ class MainActivity : AppCompatActivity() {
             }
             if (viewIntent.resolveActivity(packageManager) != null) {
                 startActivity(viewIntent)
-                return
-            }
-            val fallback = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, lastCapturedMime)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            if (fallback.resolveActivity(packageManager) != null) {
-                startActivity(fallback)
                 return
             }
         }
@@ -424,19 +621,6 @@ class MainActivity : AppCompatActivity() {
             else -> R.drawable.shutter_photo
         }
         shutterButton.setBackgroundResource(resId)
-    }
-
-    override fun onDestroy() {
-        activeRecorder?.let {
-            lutProcessor?.detachRecordingSurface()
-            it.stop()
-        }
-        activeRecorder = null
-        rawPipeline?.shutdown()
-        rawPipeline = null
-        lutProcessor?.release()
-        lutProcessor = null
-        super.onDestroy()
     }
 
     companion object {
