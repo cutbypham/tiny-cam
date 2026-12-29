@@ -101,7 +101,7 @@ class MainActivity : AppCompatActivity() {
     private var hasFlash = false
     private var zoomRatio = 1.0f
     private var maxZoomRatio = 4.0f
-    private var lastZoomIntTick = 1
+    private var lastZoomHalfTick = 2
     private lateinit var scaleDetector: ScaleGestureDetector
     private val hideFocusRingRunnable = Runnable {
         focusRing.animate().cancel()
@@ -179,9 +179,9 @@ class MainActivity : AppCompatActivity() {
                 val next = 1.0f + (maxZoomRatio - 1.0f) * (progress / 100f)
                 zoomRatio = next
                 zoomBadge.text = String.format(Locale.US, "%.1fx", next)
-                val whole = next.toInt()
-                if (whole != lastZoomIntTick) {
-                    lastZoomIntTick = whole
+                val halfStep = (next * 2f).toInt()
+                if (halfStep != lastZoomHalfTick) {
+                    lastZoomHalfTick = halfStep
                     seekBar.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 }
                 updateRepeatingRequest()
@@ -194,7 +194,7 @@ class MainActivity : AppCompatActivity() {
         zoomBadge.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             zoomRatio = 1.0f
-            lastZoomIntTick = 1
+            lastZoomHalfTick = 2
             zoomSeek.progress = 0
             zoomBadge.text = "1.0x"
             updateRepeatingRequest()
@@ -532,7 +532,7 @@ class MainActivity : AppCompatActivity() {
         maxZoomRatio = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f)
             .coerceIn(1.0f, 6.0f)
         zoomRatio = 1.0f
-        lastZoomIntTick = 1
+        lastZoomHalfTick = 2
         runOnUiThread {
             zoomSeek.progress = 0
             zoomBadge.text = "1.0x"
@@ -858,7 +858,7 @@ class MainActivity : AppCompatActivity() {
     private fun submitRaw(image: Image, result: TotalCaptureResult) {
         val chars = cameraCharacteristics ?: run { image.close(); return }
         val rot = computeJpegRotation()
-        rawPipeline?.submit(image, chars, result, rot)
+        rawPipeline?.submit(image, chars, result, rot, zoomRatio)
     }
 
     private fun saveJpegImage(image: Image) {

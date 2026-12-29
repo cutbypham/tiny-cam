@@ -60,7 +60,8 @@ class RawToJpegPipeline(
         image: Image,
         characteristics: CameraCharacteristics,
         result: CaptureResult,
-        rotationDegrees: Int
+        rotationDegrees: Int,
+        zoomRatio: Float = 1.0f
     ) {
         val width = image.width
         val height = image.height
@@ -101,7 +102,7 @@ class RawToJpegPipeline(
         Log.i(TAG, "RAW meta: ${width}x$height cfa=$cfa wl=$whiteLevel bl=${bl.joinToString("/")} dynBl=${dynBl?.joinToString("/")}")
 
         val stamp = "${System.currentTimeMillis()}"
-        val metaText = (listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees) + ccmVals.toList())
+        val metaText = (listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees) + ccmVals.toList() + listOf(zoomRatio))
             .joinToString(",")
         val count = pendingCount.incrementAndGet()
         onQueueChanged(count)
@@ -127,7 +128,8 @@ class RawToJpegPipeline(
                     wbG,
                     wbB,
                     rotationDegrees,
-                    ccmVals
+                    ccmVals,
+                    zoomRatio
                 )
                 Log.i(TAG, "RAW GPU developed $name in ${System.currentTimeMillis() - t0}ms")
                 if (name != null) onSaved(name)
@@ -169,6 +171,7 @@ class RawToJpegPipeline(
             } else {
                 floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
             }
+            val zoom = if (p.size >= 23) p[22].toFloat().coerceAtLeast(1.0f) else 1.0f
             val name = developAndSaveGpu(
                 rawBytes,
                 p[0].toInt(),
@@ -181,7 +184,8 @@ class RawToJpegPipeline(
                 p[10].toFloat(),
                 p[11].toFloat(),
                 p[12].toInt(),
-                ccmVals
+                ccmVals,
+                zoom
             )
             Log.i(TAG, "RAW GPU developed $name in ${System.currentTimeMillis() - t0}ms")
             if (name != null) onSaved(name)
@@ -205,7 +209,8 @@ class RawToJpegPipeline(
         wbG: Float,
         wbB: Float,
         rotationDegrees: Int,
-        ccm: FloatArray
+        ccm: FloatArray,
+        zoomRatio: Float = 1.0f
     ): String? {
         val invRange = 1f / max(1f, whiteLevel - blackLevel[0])
 
@@ -321,7 +326,8 @@ class RawToJpegPipeline(
             gScale = evGain,
             bScale = ratioB * s8CalB * evGain,
             ccm = ccm,
-            rotationDegrees = rotationDegrees
+            rotationDegrees = rotationDegrees,
+            zoomRatio = zoomRatio
         ) ?: return null
 
         val name = "TC_RAW_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())}.jpg"
