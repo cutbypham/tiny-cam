@@ -303,17 +303,21 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Keep even dimensions matching the 4:3 open-gate stream (landscape sensor orientation)
-        val w = (processor.lastInputWidth / 2) * 2
-        val h = (processor.lastInputHeight / 2) * 2
-        val rotation = boundCamera?.cameraInfo?.sensorRotationDegrees ?: 90
+        // rawTexMatrix already delivers the image upright in portrait (3:4), so swap
+        // sensor landscape dims (1600x1200) -> portrait (1200x1600) with rotation=0
+        val rawW = (processor.lastInputWidth / 2) * 2
+        val rawH = (processor.lastInputHeight / 2) * 2
+        val sensorRot = boundCamera?.cameraInfo?.sensorRotationDegrees ?: 90
+        val isPortraitSensor = (sensorRot == 90 || sensorRot == 270)
+        val w = if (isPortraitSensor) minOf(rawW, rawH) else maxOf(rawW, rawH)
+        val h = if (isPortraitSensor) maxOf(rawW, rawH) else minOf(rawW, rawH)
         val recorder = HevcUnprocessedRecorder(
             this,
             w,
             h,
             fps = 30,
             bitrate = 35_000_000,
-            orientationHint = rotation
+            orientationHint = 0
         )
         try {
             val encSurface = recorder.start { err ->
