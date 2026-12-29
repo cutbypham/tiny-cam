@@ -43,22 +43,6 @@
             android:background="@drawable/bg_focus_ring"
             android:clickable="false"
             android:focusable="false" />
-
-        <TextView
-            android:id="@+id/zoomBadge"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="bottom|center_horizontal"
-            android:layout_marginBottom="14dp"
-            android:alpha="0"
-            android:background="@drawable/bg_mode_pill"
-            android:clickable="false"
-            android:focusable="false"
-            android:paddingHorizontal="12dp"
-            android:paddingVertical="4dp"
-            android:textColor="#FFFFFF"
-            android:textSize="12sp"
-            android:textStyle="bold" />
     </FrameLayout>
 
     <LinearLayout
@@ -115,7 +99,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginBottom="146dp"
+        android:layout_marginBottom="188dp"
         android:background="@drawable/bg_mode_pill"
         android:ellipsize="end"
         android:maxWidth="280dp"
@@ -126,6 +110,38 @@
         android:textSize="13sp"
         android:textStyle="bold"
         android:visibility="gone" />
+
+    <LinearLayout
+        android:id="@+id/zoomBar"
+        android:layout_width="wrap_content"
+        android:layout_height="36dp"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="138dp"
+        android:background="@drawable/bg_mode_pill"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="12dp">
+
+        <TextView
+            android:id="@+id/zoomBadge"
+            android:layout_width="38dp"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:text="1.0x"
+            android:textColor="#FFD60A"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <SeekBar
+            android:id="@+id/zoomSeek"
+            android:layout_width="172dp"
+            android:layout_height="wrap_content"
+            android:max="100"
+            android:progress="0"
+            android:progressDrawable="@drawable/bg_zoom_progress"
+            android:splitTrack="false"
+            android:thumb="@drawable/bg_zoom_thumb" />
+    </LinearLayout>
 
     <LinearLayout
         android:layout_width="match_parent"

@@ -44,6 +44,7 @@ import android.view.ViewOutlineProvider
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var shutterFlash: View
     private lateinit var recBorder: View
     private lateinit var focusRing: View
+    private lateinit var zoomSeek: SeekBar
     private lateinit var zoomBadge: TextView
     private lateinit var flashToggle: ImageView
     private lateinit var wbToggle: TextView
@@ -99,11 +101,8 @@ class MainActivity : AppCompatActivity() {
     private var hasFlash = false
     private var zoomRatio = 1.0f
     private var maxZoomRatio = 4.0f
+    private var lastZoomIntTick = 1
     private lateinit var scaleDetector: ScaleGestureDetector
-    private val hideZoomBadgeRunnable = Runnable {
-        zoomBadge.animate().cancel()
-        zoomBadge.animate().alpha(0f).setDuration(220).start()
-    }
     private val hideFocusRingRunnable = Runnable {
         focusRing.animate().cancel()
         focusRing.animate().alpha(0f).setDuration(220).start()
@@ -170,8 +169,36 @@ class MainActivity : AppCompatActivity() {
         shutterFlash = findViewById(R.id.shutterFlash)
         recBorder = findViewById(R.id.recBorder)
         focusRing = findViewById(R.id.focusRing)
+        zoomSeek = findViewById(R.id.zoomSeek)
         zoomBadge = findViewById(R.id.zoomBadge)
         flashToggle = findViewById(R.id.flashToggle)
+
+        zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val next = 1.0f + (maxZoomRatio - 1.0f) * (progress / 100f)
+                zoomRatio = next
+                zoomBadge.text = String.format(Locale.US, "%.1fx", next)
+                val whole = next.toInt()
+                if (whole != lastZoomIntTick) {
+                    lastZoomIntTick = whole
+                    seekBar.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+                updateRepeatingRequest()
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+        })
+
+        // Tap the 1.0x badge to snap right back to 1.0x
+        zoomBadge.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            zoomRatio = 1.0f
+            lastZoomIntTick = 1
+            zoomSeek.progress = 0
+            zoomBadge.text = "1.0x"
+            updateRepeatingRequest()
+        }
         wbToggle = findViewById(R.id.wbToggle)
 
         flashToggle.setOnClickListener {
@@ -376,6 +403,8 @@ class MainActivity : AppCompatActivity() {
                 if (abs(next - zoomRatio) > 0.005f) {
                     zoomRatio = next
                     showZoomBadge(next)
+                    val pct = (((next - 1.0f) / (maxZoomRatio - 1.0f).coerceAtLeast(0.01f)) * 100f).toInt().coerceIn(0, 100)
+                    zoomSeek.progress = pct
                     updateRepeatingRequest()
                 }
                 return true
@@ -503,6 +532,11 @@ class MainActivity : AppCompatActivity() {
         maxZoomRatio = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f)
             .coerceIn(1.0f, 6.0f)
         zoomRatio = 1.0f
+        lastZoomIntTick = 1
+        runOnUiThread {
+            zoomSeek.progress = 0
+            zoomBadge.text = "1.0x"
+        }
         hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         runOnUiThread {
             flashToggle.visibility = if (hasFlash) View.VISIBLE else View.GONE
@@ -1025,10 +1059,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun showZoomBadge(ratio: Float) {
         zoomBadge.text = String.format(Locale.US, "%.1fx", ratio)
-        zoomBadge.animate().cancel()
-        zoomBadge.alpha = 1f
-        uiHandler.removeCallbacks(hideZoomBadgeRunnable)
-        uiHandler.postDelayed(hideZoomBadgeRunnable, 1200L)
     }
 
     private fun updateFlashLabel() {
