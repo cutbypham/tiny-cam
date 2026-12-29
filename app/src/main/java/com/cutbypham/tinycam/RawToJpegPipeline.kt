@@ -250,18 +250,14 @@ class RawToJpegPipeline(
                 val blR = rSamples[idx005].coerceIn(0f, 0.06f)
                 val blG = gSamples[idx005].coerceIn(0f, 0.06f)
                 val blB = bSamples[idx005].coerceIn(0f, 0.06f)
-                estBlackG = blG
-                for (i in 0..3) {
-                    effectiveBl[i] = when (kinds[i]) {
-                        0 -> blR * whiteLevel
-                        1 -> blG * whiteLevel
-                        else -> blB * whiteLevel
-                    }
-                }
-                // Adjust channel sums for accurate Grey-World fallback if needed
-                sumR = max(0.0, sumR - blR * colorCount)
-                sumG = max(0.0, sumG - blG * colorCount)
-                sumB = max(0.0, sumB - blB * colorCount)
+                // Use the COMMON minimum floor across R/G/B so we never kill one channel
+                // relative to the others (kills green/magenta shadow casts completely).
+                val commonBl = minOf(blR, blG, blB)
+                estBlackG = commonBl
+                for (i in 0..3) effectiveBl[i] = commonBl * whiteLevel
+                sumR = max(0.0, sumR - commonBl * colorCount)
+                sumG = max(0.0, sumG - commonBl * colorCount)
+                sumB = max(0.0, sumB - commonBl * colorCount)
             }
             val median = max(gSamples[sCount / 2] - estBlackG, 0.015f)
             val gain = (0.18f / median).coerceIn(1.0f, 10.0f)
