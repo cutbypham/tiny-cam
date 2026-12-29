@@ -114,6 +114,13 @@ class MainActivity : AppCompatActivity() {
         focusRing.animate().cancel()
         focusRing.animate().alpha(0f).setDuration(220).start()
     }
+    private val resumeContinuousAfRunnable = Runnable {
+        if (!isManualFocus) {
+            previewRequestBuilder?.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+            previewRequestBuilder?.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+            updateRepeatingRequest()
+        }
+    }
     private var deviceOrientationDeg = 0
     private var lastUiRotationDeg = 0f
     private var orientationListener: OrientationEventListener? = null
@@ -742,21 +749,40 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (isManualFocus) return
-        val cx = (sx * activeArray.width()).toInt()
-        val cy = (sy * activeArray.height()).toInt()
-        val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).toInt()
-        val left = (cx - half).coerceIn(activeArray.left, activeArray.right - 2)
-        val top = (cy - half).coerceIn(activeArray.top, activeArray.bottom - 2)
-        val right = (left + half * 2).coerceAtMost(activeArray.right)
-        val bottom = (top + half * 2).coerceAtMost(activeArray.bottom)
+        val crop = builder.get(CaptureRequest.SCALER_CROP_REGION) ?: activeArray
+        val cx = crop.left + (sx * crop.width()).toInt()
+        val cy = crop.top + (sy * crop.height()).toInt()
+        // Slightly wider metering box (12% vs 8%) gives PDAF ~2.2x more texture to lock fast
+        val half = (minOf(crop.width(), crop.height()) * 0.12f).toInt()
+        val left = (cx - half).coerceIn(crop.left, crop.right - 2)
+        val top = (cy - half).coerceIn(crop.top, crop.bottom - 2)
+        val right = (left + half * 2).coerceAtMost(crop.right)
+        val bottom = (top + half * 2).coerceAtMost(crop.bottom)
         val rect = MeteringRectangle(left, top, right - left, bottom - top, MeteringRectangle.METERING_WEIGHT_MAX)
 
+        uiHandler.removeCallbacks(resumeContinuousAfRunnable)
         runCatching {
             builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
             builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            // Cancel any stale sweep cleanly, then fire a crisp single AF sweep
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
             session.capture(builder.build(), null, handler)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    s: CameraCaptureSession,
+                    r: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    val state = result.get(CaptureResult.CONTROL_AF_STATE)
+                    if (state == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                        state == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                    ) {
+                        uiHandler.postDelayed(resumeContinuousAfRunnable, 3000L)
+                    }
+                }
+            }, handler)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             session.setRepeatingRequest(builder.build(), null, handler)
         }
