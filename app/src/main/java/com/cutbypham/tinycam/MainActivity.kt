@@ -50,7 +50,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewSurface: SurfaceView
     private lateinit var wbToggle: TextView
     private lateinit var modeToggle: TextView
-    private lateinit var flipButton: TextView
+    private lateinit var flipButton: ImageView
     private lateinit var shutterButton: View
     private lateinit var statusText: TextView
 
