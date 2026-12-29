@@ -96,21 +96,39 @@ class RawToJpegPipeline(
             ccmVals[0] = 1f; ccmVals[4] = 1f; ccmVals[8] = 1f
         }
 
+        Log.i(TAG, "RAW meta: ${width}x$height cfa=$cfa wl=$whiteLevel bl=${bl.joinToString("/")} dynBl=${dynBl?.joinToString("/")} wb=${"%.2f/%.2f/%.2f".format(wbR, wbG, wbB)} ccm0=${"%.2f/%.2f/%.2f".format(ccmVals[0], ccmVals[4], ccmVals[8])}")
+
         val stamp = "${System.currentTimeMillis()}"
         val metaText = (listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees) + ccmVals.toList())
             .joinToString(",")
         val count = pendingCount.incrementAndGet()
         onQueueChanged(count)
 
-        // Spill + develop entirely on the background-priority worker so cameraHandler
-        // and the live viewfinder preview never stall on disk I/O.
+        // Develop directly from in-memory rawBytes (skips writing+rereading 32MB on flash!)
+        // while keeping meta/raw files only for crash-resume if the app dies mid-shot.
         worker.execute {
             val rawFile = File(queueDir, "$stamp.raw")
             val metaFile = File(queueDir, "$stamp.meta")
             try {
                 rawFile.writeBytes(rawBytes)
                 metaFile.writeText(metaText)
-                processJob(metaFile, rawFile)
+                val t0 = System.currentTimeMillis()
+                val name = developAndSaveGpu(
+                    rawBytes,
+                    width,
+                    height,
+                    rowStride,
+                    cfa,
+                    bl,
+                    whiteLevel,
+                    wbR,
+                    wbG,
+                    wbB,
+                    rotationDegrees,
+                    ccmVals
+                )
+                Log.i(TAG, "RAW GPU developed $name in ${System.currentTimeMillis() - t0}ms")
+                if (name != null) onSaved(name)
             } catch (t: Throwable) {
                 Log.e(TAG, "RAW GPU develop failed", t)
             } finally {

@@ -146,21 +146,39 @@ class RawGpuDeveloper {
 
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quadVerts)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-        // Flush + 1-frame yield so Mali-G57 (vivo mt6781) renders live viewfinder frames smoothly
-        GLES30.glFlush()
-        runCatching { Thread.sleep(16) }
 
-        // Pass 2: Fast 3x3 step-2 edge-aware chroma-only YCbCr denoise (~3x faster than 5x5 on Mali!)
+        // Tiled 4-strip Pass 1 with flushes + yields so 2-core Mali-G57 (vivo) never starves the live preview
+        val strips = 4
+        val stripH = (outH + strips - 1) / strips
+        GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
+        for (i in 0 until strips) {
+            val y0 = i * stripH
+            val h = minOf(stripH, outH - y0)
+            if (h <= 0) break
+            GLES30.glScissor(0, y0, outW, h)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glFlush()
+            runCatching { Thread.sleep(8) }
+        }
+
+        // Pass 2: Fast 3x3 step-2 edge-aware chroma-only YCbCr denoise in 4 strips
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, outTex, 0)
         GLES30.glUseProgram(chromaProgram)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(chromaProgram, "uTex"), 0)
         GLES30.glUniform2i(GLES30.glGetUniformLocation(chromaProgram, "uSize"), outW, outH)
-        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        for (i in 0 until strips) {
+            val y0 = i * stripH
+            val h = minOf(stripH, outH - y0)
+            if (h <= 0) break
+            GLES30.glScissor(0, y0, outW, h)
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glFlush()
+            runCatching { Thread.sleep(8) }
+        }
+        GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
         GLES30.glDisableVertexAttribArray(0)
-        GLES30.glFlush()
 
         // Read back directly into Bitmap (native direct buffer avoids duplicate IntArray!)
         val readBuf = ByteBuffer.allocateDirect(outW * outH * 4).order(ByteOrder.nativeOrder())
