@@ -36,6 +36,7 @@ class HevcUnprocessedRecorder(
     private var audioRecord: AudioRecord? = null
     private var muxer: MediaMuxer? = null
     private var pfd: ParcelFileDescriptor? = null
+    private var outputUri: android.net.Uri? = null
 
     private var videoTrackIndex = -1
     private var audioTrackIndex = -1
@@ -65,10 +66,12 @@ class HevcUnprocessedRecorder(
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/TinyCam")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
             }
         }
         val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
             ?: error("Failed to create MediaStore video entry")
+        outputUri = uri
         pfd = context.contentResolver.openFileDescriptor(uri, "rw")
             ?: error("Failed to open video file descriptor")
         muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -136,6 +139,15 @@ class HevcUnprocessedRecorder(
             muxerStarted = false
         }
         runCatching { pfd?.close() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            outputUri?.let { uri ->
+                val done = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                }
+                runCatching { context.contentResolver.update(uri, done, null, null) }
+            }
+        }
+        outputUri = null
         saveCalibratedGain()
 
         videoCodec = null
