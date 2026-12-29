@@ -11,6 +11,7 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
@@ -29,7 +30,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 class LutSurfaceProcessor(
     private val lut: CubeLut?
 ) {
-    private val glThread = HandlerThread("TinyCam-GL").apply { start() }
+    private val glThread = HandlerThread("TinyCam-GL", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val glHandler = Handler(glThread.looper)
 
     private val released = AtomicBoolean(false)

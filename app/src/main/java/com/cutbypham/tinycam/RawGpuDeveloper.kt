@@ -147,8 +147,11 @@ class RawGpuDeveloper {
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quadVerts)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+        // Flush + 1-frame yield so Mali-G57 (vivo mt6781) renders live viewfinder frames smoothly
+        GLES30.glFlush()
+        runCatching { Thread.sleep(16) }
 
-        // Pass 2: Edge-aware chroma-only YCbCr denoise (keeps Y luminance 100% razor sharp!)
+        // Pass 2: Fast 3x3 step-2 edge-aware chroma-only YCbCr denoise (~3x faster than 5x5 on Mali!)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, outTex, 0)
         GLES30.glUseProgram(chromaProgram)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -157,7 +160,7 @@ class RawGpuDeveloper {
         GLES30.glUniform2i(GLES30.glGetUniformLocation(chromaProgram, "uSize"), outW, outH)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glDisableVertexAttribArray(0)
-        GLES30.glFinish()
+        GLES30.glFlush()
 
         // Read back directly into Bitmap (native direct buffer avoids duplicate IntArray!)
         val readBuf = ByteBuffer.allocateDirect(outW * outH * 4).order(ByteOrder.nativeOrder())
@@ -404,9 +407,9 @@ void main() {
     float wSum = 1.0;
     vec2 ccSum = cYcc.yz;
 
-    // 5x5 sparse bilateral tap (step 2 covers a clean 9x9 area with just 24 taps!)
-    for (int dy = -2; dy <= 2; dy++) {
-        for (int dx = -2; dx <= 2; dx++) {
+    // 3x3 sparse bilateral tap (step 2 covers a 5x5 area with only 8 neighbor fetches — 3x faster on Mali!)
+    for (int dy = -1; dy <= 1; dy++) {
+        for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             ivec2 q = clamp(p + ivec2(dx * 2, dy * 2), ivec2(0), uSize - ivec2(1));
             vec3 nYcc = rgbToYcbcr(texelFetch(uTex, q, 0).rgb);
