@@ -20,6 +20,7 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
@@ -49,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
     private var loadedLut: CubeLut? = null
+    private var lutProcessor: LutSurfaceProcessor? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -77,9 +79,13 @@ class MainActivity : AppCompatActivity() {
         }.onFailure {
             Log.e(TAG, "Failed to load LUT asset", it)
         }.getOrNull()
+        lutProcessor = LutSurfaceProcessor(loadedLut).also {
+            it.lutEnabled = lutEnabled && loadedLut != null
+        }
 
         lutToggle.setOnClickListener {
             lutEnabled = !lutEnabled
+            lutProcessor?.lutEnabled = lutEnabled && loadedLut != null
             lutToggle.setText(if (lutEnabled) R.string.lut_on else R.string.lut_off)
         }
 
@@ -148,13 +154,17 @@ class MainActivity : AppCompatActivity() {
             videoCapture = VideoCapture.withOutput(recorder)
 
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+            val useCaseGroupBuilder = UseCaseGroup.Builder()
+                .addUseCase(preview)
+                .addUseCase(imageCapture!!)
+                .addUseCase(videoCapture!!)
+            lutProcessor?.let { useCaseGroupBuilder.addEffect(it.createCameraEffect()) }
+
             provider.unbindAll()
             val camera = provider.bindToLifecycle(
                 this,
                 selector,
-                preview,
-                imageCapture,
-                videoCapture
+                useCaseGroupBuilder.build()
             )
 
             // Apply subtle -0.3 EV highlight protection when supported.
@@ -248,6 +258,12 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        lutProcessor?.release()
+        lutProcessor = null
+        super.onDestroy()
     }
 
     companion object {
