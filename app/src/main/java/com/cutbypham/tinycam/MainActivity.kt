@@ -15,13 +15,19 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.AspectRatio
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -39,6 +45,7 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
+    private lateinit var wbToggle: TextView
     private lateinit var modeToggle: TextView
     private lateinit var flipButton: TextView
     private lateinit var shutterButton: View
@@ -46,6 +53,8 @@ class MainActivity : AppCompatActivity() {
 
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var isVideoMode = false
+    private var lockDaylightWb = false
+    private var boundCamera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
@@ -68,6 +77,8 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         previewView = findViewById(R.id.previewView)
+        previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
+        wbToggle = findViewById(R.id.wbToggle)
         modeToggle = findViewById(R.id.modeToggle)
         flipButton = findViewById(R.id.flipButton)
         shutterButton = findViewById(R.id.shutterButton)
@@ -80,6 +91,13 @@ class MainActivity : AppCompatActivity() {
         }.getOrNull()
         lutProcessor = LutSurfaceProcessor(loadedLut).also {
             it.lutEnabled = loadedLut != null
+        }
+
+        wbToggle.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            lockDaylightWb = !lockDaylightWb
+            wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
+            applyWbSetting()
         }
 
         modeToggle.setOnClickListener {
@@ -133,19 +151,44 @@ class MainActivity : AppCompatActivity() {
             CaptureRequest.NOISE_REDUCTION_MODE,
             CaptureRequest.NOISE_REDUCTION_MODE_FAST
         )
+        ext.setCaptureRequestOption(
+            CaptureRequest.CONTROL_AWB_MODE,
+            if (lockDaylightWb) CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+            else CaptureRequest.CONTROL_AWB_MODE_AUTO
+        )
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun applyWbSetting() {
+        val cam = boundCamera ?: return
+        val mode = if (lockDaylightWb) {
+            CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+        } else {
+            CaptureRequest.CONTROL_AWB_MODE_AUTO
+        }
+        val opts = CaptureRequestOptions.Builder()
+            .setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, mode)
+            .build()
+        Camera2CameraControl.from(cam.cameraControl).setCaptureRequestOptions(opts)
     }
 
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             val provider = providerFuture.get()
+            val openGateSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .build()
+
             val previewBuilder = Preview.Builder()
+                .setResolutionSelector(openGateSelector)
             applyGentleDefaults(Camera2Interop.Extender(previewBuilder))
             val preview = previewBuilder.build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
 
             val imageBuilder = ImageCapture.Builder()
+                .setResolutionSelector(openGateSelector)
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             applyGentleDefaults(Camera2Interop.Extender(imageBuilder))
             imageCapture = imageBuilder.build()
@@ -155,6 +198,7 @@ class MainActivity : AppCompatActivity() {
                 FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
             )
             val recorder = Recorder.Builder()
+                .setAspectRatio(AspectRatio.RATIO_4_3)
                 .setQualitySelector(qualitySelector)
                 .build()
             videoCapture = VideoCapture.withOutput(recorder)
@@ -172,6 +216,7 @@ class MainActivity : AppCompatActivity() {
                 selector,
                 useCaseGroupBuilder.build()
             )
+            boundCamera = camera
 
             // Apply subtle -0.3 EV highlight protection when supported.
             val evState = camera.cameraInfo.exposureState

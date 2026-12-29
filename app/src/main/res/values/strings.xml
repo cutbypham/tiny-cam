@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TinyCam</string>
+    <string name="wb_auto">AWB</string>
+    <string name="wb_daylight">5600K</string>
     <string name="mode_photo">PHOTO</string>
     <string name="mode_video">VIDEO</string>
     <string name="flip">FLIP</string>
