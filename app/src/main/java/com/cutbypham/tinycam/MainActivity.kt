@@ -38,7 +38,6 @@ import java.util.Locale
 class MainActivity : AppCompatActivity() {
 
     private lateinit var previewView: PreviewView
-    private lateinit var lutToggle: TextView
     private lateinit var modeToggle: TextView
     private lateinit var flipButton: TextView
     private lateinit var shutterButton: View
@@ -46,7 +45,6 @@ class MainActivity : AppCompatActivity() {
 
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var isVideoMode = false
-    private var lutEnabled = true
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var activeRecording: Recording? = null
@@ -69,7 +67,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         previewView = findViewById(R.id.previewView)
-        lutToggle = findViewById(R.id.lutToggle)
         modeToggle = findViewById(R.id.modeToggle)
         flipButton = findViewById(R.id.flipButton)
         shutterButton = findViewById(R.id.shutterButton)
@@ -81,13 +78,7 @@ class MainActivity : AppCompatActivity() {
             Log.e(TAG, "Failed to load LUT asset", it)
         }.getOrNull()
         lutProcessor = LutSurfaceProcessor(loadedLut).also {
-            it.lutEnabled = lutEnabled && loadedLut != null
-        }
-
-        lutToggle.setOnClickListener {
-            lutEnabled = !lutEnabled
-            lutProcessor?.lutEnabled = lutEnabled && loadedLut != null
-            lutToggle.setText(if (lutEnabled) R.string.lut_on else R.string.lut_off)
+            it.lutEnabled = loadedLut != null
         }
 
         modeToggle.setOnClickListener {

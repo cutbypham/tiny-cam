@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TinyCam</string>
-    <string name="lut_on">LUT ON</string>
-    <string name="lut_off">LUT OFF</string>
     <string name="mode_photo">PHOTO</string>
     <string name="mode_video">VIDEO</string>
     <string name="flip">FLIP</string>
