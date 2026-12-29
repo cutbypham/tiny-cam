@@ -195,7 +195,15 @@ class MainActivity : AppCompatActivity() {
                     activeQrText = text
                     if (text != null && !isVideoMode && activeRecorder == null) {
                         qrPill.text = text
-                        qrPill.visibility = View.VISIBLE
+                        if (qrPill.visibility != View.VISIBLE) {
+                            qrPill.visibility = View.VISIBLE
+                            val haptic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                HapticFeedbackConstants.CONFIRM
+                            } else {
+                                HapticFeedbackConstants.VIRTUAL_KEY
+                            }
+                            qrPill.performHapticFeedback(haptic)
+                        }
                     } else {
                         qrPill.visibility = View.GONE
                     }

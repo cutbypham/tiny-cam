@@ -32,7 +32,12 @@ class QrScannerHelper(
     private var lastText: String? = null
 
     private val reader = MultiFormatReader().apply {
-        setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+        setHints(
+            mapOf(
+                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                DecodeHintType.TRY_HARDER to true
+            )
+        )
     }
 
     private val tickRunnable = object : Runnable {
@@ -87,17 +92,27 @@ class QrScannerHelper(
         pixels = null
     }
 
-    private fun decodeFrame(bmp: Bitmap) {
-        val buf = pixels ?: return
-        bmp.getPixels(buf, 0, SCAN_W, 0, 0, SCAN_W, SCAN_H)
-        val source = RGBLuminanceSource(SCAN_W, SCAN_H, buf)
-        val bitmap = BinaryBitmap(HybridBinarizer(source))
-        val decoded = try {
-            reader.decodeWithState(bitmap)?.text?.trim()?.takeIf { it.isNotEmpty() }
+    private fun tryDecode(source: RGBLuminanceSource): String? {
+        return try {
+            reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))
+                ?.text?.trim()?.takeIf { it.isNotEmpty() }
         } catch (_: Throwable) {
             null
         } finally {
             reader.reset()
+        }
+    }
+
+    private fun decodeFrame(bmp: Bitmap) {
+        val buf = pixels ?: return
+        bmp.getPixels(buf, 0, SCAN_W, 0, 0, SCAN_W, SCAN_H)
+        val fullSource = RGBLuminanceSource(SCAN_W, SCAN_H, buf)
+        // Pass 1: full 960x1280 frame. Pass 2: center 50% crop for distant/small QR codes.
+        var decoded = tryDecode(fullSource)
+        if (decoded == null) {
+            decoded = tryDecode(
+                fullSource.crop(SCAN_W / 4, SCAN_H / 4, SCAN_W / 2, SCAN_H / 2) as RGBLuminanceSource
+            )
         }
 
         if (decoded != null) {
@@ -116,8 +131,8 @@ class QrScannerHelper(
     }
 
     companion object {
-        private const val SCAN_W = 480
-        private const val SCAN_H = 640
-        private const val SCAN_INTERVAL_MS = 750L
+        private const val SCAN_W = 960
+        private const val SCAN_H = 1280
+        private const val SCAN_INTERVAL_MS = 650L
     }
 }
