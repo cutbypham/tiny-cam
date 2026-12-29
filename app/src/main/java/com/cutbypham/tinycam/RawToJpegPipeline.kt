@@ -96,7 +96,7 @@ class RawToJpegPipeline(
             ccmVals[0] = 1f; ccmVals[4] = 1f; ccmVals[8] = 1f
         }
 
-        Log.i(TAG, "RAW meta: ${width}x$height cfa=$cfa wl=$whiteLevel bl=${bl.joinToString("/")} dynBl=${dynBl?.joinToString("/")} wb=${"%.2f/%.2f/%.2f".format(wbR, wbG, wbB)} ccm0=${"%.2f/%.2f/%.2f".format(ccmVals[0], ccmVals[4], ccmVals[8])}")
+        Log.i(TAG, "RAW meta: ${width}x$height cfa=$cfa wl=$whiteLevel bl=${bl.joinToString("/")} dynBl=${dynBl?.joinToString("/")}")
 
         val stamp = "${System.currentTimeMillis()}"
         val metaText = (listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees) + ccmVals.toList())
@@ -302,6 +302,11 @@ class RawToJpegPipeline(
             ratioB = rawRatioB.coerceIn(0.8f, 3.0f)
         }
 
+        // Samsung S8 (bl==0) HAL sends slightly green-biased quantized WB/CCM on Android 9;
+        // nudge R (+4%) and B (+8%) to match true-to-eye neutral balance with the vivo.
+        val s8CalR = if (blIsZero && ccm[4] > 1.2f) 1.04f else 1.0f
+        val s8CalB = if (blIsZero && ccm[4] > 1.2f) 1.08f else 1.0f
+
         val finalBmp = gpuDev.develop(
             rawBytes = rawBytes,
             width = width,
@@ -310,9 +315,9 @@ class RawToJpegPipeline(
             cfa = cfa,
             blackLevel = effectiveBl,
             whiteLevel = whiteLevel,
-            rScale = ratioR * evGain,
+            rScale = ratioR * s8CalR * evGain,
             gScale = evGain,
-            bScale = ratioB * evGain,
+            bScale = ratioB * s8CalB * evGain,
             ccm = ccm,
             rotationDegrees = rotationDegrees
         ) ?: return null
