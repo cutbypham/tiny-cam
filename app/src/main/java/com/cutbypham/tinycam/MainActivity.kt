@@ -60,6 +60,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var viewfinderFrame: View
     private lateinit var previewSurface: SurfaceView
+    private lateinit var gridOverlay: GridAndLevelView
     private lateinit var shutterFlash: View
     private lateinit var recBorder: View
     private lateinit var focusRing: View
@@ -166,6 +167,7 @@ class MainActivity : AppCompatActivity() {
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         viewfinderFrame = findViewById(R.id.viewfinderFrame)
         previewSurface = findViewById(R.id.previewSurface)
+        gridOverlay = findViewById(R.id.gridOverlay)
         shutterFlash = findViewById(R.id.shutterFlash)
         recBorder = findViewById(R.id.recBorder)
         focusRing = findViewById(R.id.focusRing)
@@ -469,12 +471,14 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         startCameraThread()
         orientationListener?.enable()
+        gridOverlay.start()
         requestPermissionsAndOpen()
         qrScanner?.start()
     }
 
     override fun onPause() {
         qrScanner?.stop()
+        gridOverlay.stop()
         orientationListener?.disable()
         stopActiveRecording()
         closeCamera()

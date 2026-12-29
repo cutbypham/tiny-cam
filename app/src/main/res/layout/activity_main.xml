@@ -17,6 +17,13 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
+        <com.cutbypham.tinycam.GridAndLevelView
+            android:id="@+id/gridOverlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:clickable="false"
+            android:focusable="false" />
+
         <View
             android:id="@+id/shutterFlash"
             android:layout_width="match_parent"

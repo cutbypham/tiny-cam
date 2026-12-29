@@ -56,7 +56,6 @@ class HevcUnprocessedRecorder(
 
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
-    private var gyroLogger: GyroCsvLogger? = null
 
     var inputSurface: Surface? = null
         private set
@@ -131,8 +130,6 @@ class HevcUnprocessedRecorder(
         audioRecord = createAudioRecord()
         audioRecord?.startRecording()
 
-        gyroLogger = GyroCsvLogger(context, name).also { it.start() }
-
         running.set(true)
         videoThread = Thread({ drainVideo(vCodec, onError) }, "TinyCam-HEVC").apply { start() }
         audioThread = Thread({ pumpAudio(aCodec, onError) }, "TinyCam-Audio").apply { start() }
@@ -142,8 +139,6 @@ class HevcUnprocessedRecorder(
 
     fun stop(): String {
         if (!running.compareAndSet(true, false)) return outputDisplayName
-        runCatching { gyroLogger?.stop() }
-        gyroLogger = null
         runCatching { videoCodec?.signalEndOfInputStream() }
         runCatching { audioRecord?.stop() }
         runCatching { videoThread?.join(2500) }
