@@ -80,6 +80,10 @@ class MainActivity : AppCompatActivity() {
         previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
         wbToggle = findViewById(R.id.wbToggle)
         modeToggle = findViewById(R.id.modeToggle)
+
+        val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+        lockDaylightWb = prefs.getBoolean(KEY_LOCK_DAYLIGHT_WB, false)
+        wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
         flipButton = findViewById(R.id.flipButton)
         shutterButton = findViewById(R.id.shutterButton)
         statusText = findViewById(R.id.statusText)
@@ -96,6 +100,7 @@ class MainActivity : AppCompatActivity() {
         wbToggle.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             lockDaylightWb = !lockDaylightWb
+            prefs.edit().putBoolean(KEY_LOCK_DAYLIGHT_WB, lockDaylightWb).apply()
             wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
             applyWbSetting()
         }
@@ -331,5 +336,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val TAG = "TinyCam"
         private const val NAME_FMT = "yyyyMMdd_HHmmss"
+        private const val PREFS_NAME = "tinycam_prefs"
+        private const val KEY_LOCK_DAYLIGHT_WB = "lock_daylight_wb"
     }
 }
