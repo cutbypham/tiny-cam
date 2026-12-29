@@ -47,8 +47,7 @@
             android:layout_width="72dp"
             android:layout_height="72dp"
             android:layout_marginHorizontal="28dp"
-            android:background="@android:drawable/presence_online"
-            android:backgroundTint="#FFFFFF" />
+            android:background="@drawable/shutter_photo" />
 
         <TextView
             android:id="@+id/flipButton"

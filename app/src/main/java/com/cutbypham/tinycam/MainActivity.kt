@@ -87,6 +87,7 @@ class MainActivity : AppCompatActivity() {
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             isVideoMode = !isVideoMode
             modeToggle.setText(if (isVideoMode) R.string.mode_video else R.string.mode_photo)
+            updateShutterStyle()
         }
 
         flipButton.setOnClickListener {
@@ -251,10 +252,12 @@ class MainActivity : AppCompatActivity() {
                 is VideoRecordEvent.Start -> {
                     statusText.text = "REC"
                     statusText.visibility = View.VISIBLE
+                    updateShutterStyle(recording = true)
                 }
                 is VideoRecordEvent.Finalize -> {
                     statusText.visibility = View.GONE
                     activeRecording = null
+                    updateShutterStyle(recording = false)
                     if (!event.hasError()) {
                         Toast.makeText(this, "Saved $name", Toast.LENGTH_SHORT).show()
                     } else {
@@ -263,6 +266,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    private fun updateShutterStyle(recording: Boolean = activeRecording != null) {
+        val resId = when {
+            recording -> R.drawable.shutter_video_recording
+            isVideoMode -> R.drawable.shutter_video_idle
+            else -> R.drawable.shutter_photo
+        }
+        shutterButton.setBackgroundResource(resId)
     }
 
     override fun onDestroy() {
