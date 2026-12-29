@@ -11,6 +11,7 @@ import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 
 /**
@@ -71,8 +72,8 @@ class QrScannerHelper(
         val h = Handler(ht.looper)
         thread = ht
         bgHandler = h
-        // Slight initial delay so camera cold-start stays instant
-        h.postDelayed(tickRunnable, 900L)
+        // Short initial delay so cold-start stays instant, then scan aggressively
+        h.postDelayed(tickRunnable, 450L)
     }
 
     fun stop() {
@@ -92,9 +93,10 @@ class QrScannerHelper(
         pixels = null
     }
 
-    private fun tryDecode(source: RGBLuminanceSource): String? {
+    private fun tryDecode(source: RGBLuminanceSource, fast: Boolean): String? {
+        val binarizer = if (fast) GlobalHistogramBinarizer(source) else HybridBinarizer(source)
         return try {
-            reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))
+            reader.decodeWithState(BinaryBitmap(binarizer))
                 ?.text?.trim()?.takeIf { it.isNotEmpty() }
         } catch (_: Throwable) {
             null
@@ -107,11 +109,13 @@ class QrScannerHelper(
         val buf = pixels ?: return
         bmp.getPixels(buf, 0, SCAN_W, 0, 0, SCAN_W, SCAN_H)
         val fullSource = RGBLuminanceSource(SCAN_W, SCAN_H, buf)
-        // Pass 1: full 960x1280 frame. Pass 2: center 50% crop for distant/small QR codes.
-        var decoded = tryDecode(fullSource)
+        // Pass 1: fast GlobalHistogramBinarizer on full 960x1280 (~3x faster than HybridBinarizer).
+        // Pass 2: HybridBinarizer on center 50% crop for distant/angled/shadowed QR codes.
+        var decoded = tryDecode(fullSource, fast = true)
         if (decoded == null) {
             decoded = tryDecode(
-                fullSource.crop(SCAN_W / 4, SCAN_H / 4, SCAN_W / 2, SCAN_H / 2) as RGBLuminanceSource
+                fullSource.crop(SCAN_W / 4, SCAN_H / 4, SCAN_W / 2, SCAN_H / 2) as RGBLuminanceSource,
+                fast = false
             )
         }
 
@@ -123,7 +127,7 @@ class QrScannerHelper(
             }
         } else {
             missCount++
-            if (missCount >= 3 && lastText != null) {
+            if (missCount >= 6 && lastText != null) {
                 lastText = null
                 onResult(null)
             }
@@ -133,6 +137,6 @@ class QrScannerHelper(
     companion object {
         private const val SCAN_W = 960
         private const val SCAN_H = 1280
-        private const val SCAN_INTERVAL_MS = 650L
+        private const val SCAN_INTERVAL_MS = 220L
     }
 }
