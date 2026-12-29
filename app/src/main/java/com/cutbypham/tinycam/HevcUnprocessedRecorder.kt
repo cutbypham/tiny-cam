@@ -43,6 +43,11 @@ class HevcUnprocessedRecorder(
     private var muxerStarted = false
     private val muxerLock = Any()
 
+    // TinyMemo-matched fixed makeup gain + soft limiter + per-device auto-calibration
+    private var fixedGain = DEFAULT_GAIN
+    private var speechChunksSeen = 0
+    private var speechRmsSum = 0.0
+
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
 
@@ -96,6 +101,11 @@ class HevcUnprocessedRecorder(
         aCodec.start()
         audioCodec = aCodec
 
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        fixedGain = clampGain(prefs.getFloat(PREF_CALIBRATED_GAIN, DEFAULT_GAIN))
+        speechChunksSeen = 0
+        speechRmsSum = 0.0
+
         audioRecord = createAudioRecord()
         audioRecord?.startRecording()
 
@@ -126,6 +136,7 @@ class HevcUnprocessedRecorder(
             muxerStarted = false
         }
         runCatching { pfd?.close() }
+        saveCalibratedGain()
 
         videoCodec = null
         audioCodec = null
@@ -221,21 +232,48 @@ class HevcUnprocessedRecorder(
 
     private fun pumpAudio(codec: MediaCodec, onError: (Throwable) -> Unit) {
         val rec = audioRecord ?: return
-        val pcm = ByteArray(2048)
+        val pcm = ShortArray(1024)
         val info = MediaCodec.BufferInfo()
         var totalSamples = 0L
         try {
             while (running.get()) {
                 val read = rec.read(pcm, 0, pcm.size)
                 if (read > 0) {
+                    // Measure speech RMS for NEXT recording calibration (never jumps mid-clip)
+                    var sumSq = 0.0
+                    for (i in 0 until read) {
+                        val s = pcm[i] / 32768f
+                        sumSq += s * s
+                    }
+                    val rawRms = kotlin.math.sqrt(sumSq / read).toFloat()
+                    if (rawRms > SPEECH_RMS_GATE) {
+                        speechRmsSum += rawRms
+                        speechChunksSeen++
+                    }
+
+                    // Fixed makeup gain + smooth soft limiter (exact TinyMemo formula)
+                    for (i in 0 until read) {
+                        val s = (pcm[i] / 32768f) * fixedGain
+                        val limited = softLimit(s)
+                        var out = Math.round(limited * 32767f)
+                        if (out > 32767) out = 32767
+                        if (out < -32768) out = -32768
+                        pcm[i] = out.toShort()
+                    }
+
                     val inIdx = codec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
                         val inBuf = codec.getInputBuffer(inIdx)
-                        inBuf?.clear()
-                        inBuf?.put(pcm, 0, read)
-                        val ptsUs = (totalSamples * 1_000_000L) / SAMPLE_RATE
-                        totalSamples += read / 2
-                        codec.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                        if (inBuf != null) {
+                            inBuf.clear()
+                            val shortsToCopy = minOf(inBuf.remaining() / 2, read)
+                            for (i in 0 until shortsToCopy) {
+                                inBuf.putShort(pcm[i])
+                            }
+                            val ptsUs = (totalSamples * 1_000_000L) / SAMPLE_RATE
+                            totalSamples += shortsToCopy
+                            codec.queueInputBuffer(inIdx, 0, shortsToCopy * 2, ptsUs, 0)
+                        }
                     }
                 }
                 drainAudioOutput(codec, info)
@@ -258,6 +296,29 @@ class HevcUnprocessedRecorder(
             Log.e(TAG, "Audio pump error", t)
             onError(t)
         }
+    }
+
+    private fun saveCalibratedGain() {
+        if (speechChunksSeen < 25) return
+        val avgRms = (speechRmsSum / speechChunksSeen).toFloat()
+        val measured = clampGain(TARGET_RMS / maxOf(avgRms, 0.0005f))
+        val blended = clampGain(fixedGain * 0.4f + measured * 0.6f)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(PREF_CALIBRATED_GAIN, blended)
+            .apply()
+    }
+
+    private fun clampGain(g: Float): Float = g.coerceIn(MIN_GAIN, MAX_GAIN)
+
+    private fun softLimit(x: Float): Float {
+        val threshold = 0.80f
+        val abs = kotlin.math.abs(x)
+        if (abs <= threshold) return x
+        val excess = abs - threshold
+        val headroom = 1.0f - threshold
+        val compressed = threshold + headroom * (excess / (excess + headroom))
+        return if (x >= 0f) compressed else -compressed
     }
 
     private fun drainAudioOutput(codec: MediaCodec, info: MediaCodec.BufferInfo) {
@@ -295,5 +356,12 @@ class HevcUnprocessedRecorder(
     companion object {
         private const val TAG = "HevcUnprocessedRecorder"
         private const val SAMPLE_RATE = 48_000
+        private const val PREFS_NAME = "tinycam_prefs"
+        private const val PREF_CALIBRATED_GAIN = "calibrated_gain"
+        private const val MIN_GAIN = 1.0f
+        private const val MAX_GAIN = 40.0f
+        private const val DEFAULT_GAIN = 24.0f
+        private const val TARGET_RMS = 0.16f
+        private const val SPEECH_RMS_GATE = 0.0008f
     }
 }
