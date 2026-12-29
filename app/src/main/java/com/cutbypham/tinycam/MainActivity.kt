@@ -610,6 +610,7 @@ class MainActivity : AppCompatActivity() {
             .start()
 
         // Unmistakable mirrorless shutter blink inside the 3:4 viewfinder
+        // (no SurfaceView scale animation, which forces compositor stalls on mid-range GPUs)
         shutterFlash.animate().cancel()
         shutterFlash.alpha = 0f
         shutterFlash.animate()
@@ -622,17 +623,6 @@ class MainActivity : AppCompatActivity() {
                     .setInterpolator(DecelerateInterpolator())
                     .start()
             }
-            .start()
-
-        // Noticeable fast viewfinder punch-in settle so every shot feels crisp
-        viewfinderFrame.animate().cancel()
-        viewfinderFrame.scaleX = 0.94f
-        viewfinderFrame.scaleY = 0.94f
-        viewfinderFrame.animate()
-            .scaleX(1f)
-            .scaleY(1f)
-            .setDuration(165)
-            .setInterpolator(OvershootInterpolator(1.5f))
             .start()
     }
 
@@ -811,10 +801,6 @@ class MainActivity : AppCompatActivity() {
             updateShutterStyle(recording = true)
             recBorder.animate().cancel()
             recBorder.animate().alpha(1f).setDuration(140).setInterpolator(DecelerateInterpolator()).start()
-            viewfinderFrame.animate().cancel()
-            viewfinderFrame.scaleX = 1.012f
-            viewfinderFrame.scaleY = 1.012f
-            viewfinderFrame.animate().scaleX(1f).scaleY(1f).setDuration(140).setInterpolator(DecelerateInterpolator()).start()
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to start HEVC recorder", t)
             recorder.stop()
@@ -833,10 +819,6 @@ class MainActivity : AppCompatActivity() {
             updateShutterStyle(recording = false)
             recBorder.animate().cancel()
             recBorder.animate().alpha(0f).setDuration(120).setInterpolator(DecelerateInterpolator()).start()
-            viewfinderFrame.animate().cancel()
-            viewfinderFrame.scaleX = 0.99f
-            viewfinderFrame.scaleY = 0.99f
-            viewfinderFrame.animate().scaleX(1f).scaleY(1f).setDuration(110).setInterpolator(DecelerateInterpolator()).start()
         }
     }
 

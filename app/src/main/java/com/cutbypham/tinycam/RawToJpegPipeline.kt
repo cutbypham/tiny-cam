@@ -9,6 +9,7 @@ import android.media.Image
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
+import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
 import java.io.File
@@ -31,7 +32,10 @@ class RawToJpegPipeline(
     private val pendingCount = AtomicInteger(0)
     private val gpuDev = RawGpuDeveloper()
     private val worker = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "TinyCam-RAW-GPU")
+        Thread {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            r.run()
+        }.apply { name = "TinyCam-RAW-GPU" }
     }
 
     private val queueDir: File by lazy {
@@ -93,14 +97,28 @@ class RawToJpegPipeline(
         }
 
         val stamp = "${System.currentTimeMillis()}"
-        val rawFile = File(queueDir, "$stamp.raw")
-        val metaFile = File(queueDir, "$stamp.meta")
-        rawFile.writeBytes(rawBytes)
-        metaFile.writeText(
-            (listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees) + ccmVals.toList())
-                .joinToString(",")
-        )
-        enqueueJob(metaFile, rawFile)
+        val metaText = (listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees) + ccmVals.toList())
+            .joinToString(",")
+        val count = pendingCount.incrementAndGet()
+        onQueueChanged(count)
+
+        // Spill + develop entirely on the background-priority worker so cameraHandler
+        // and the live viewfinder preview never stall on disk I/O.
+        worker.execute {
+            val rawFile = File(queueDir, "$stamp.raw")
+            val metaFile = File(queueDir, "$stamp.meta")
+            try {
+                rawFile.writeBytes(rawBytes)
+                metaFile.writeText(metaText)
+                processJob(metaFile, rawFile)
+            } catch (t: Throwable) {
+                Log.e(TAG, "RAW GPU develop failed", t)
+            } finally {
+                runCatching { rawFile.delete() }
+                runCatching { metaFile.delete() }
+                onQueueChanged(pendingCount.decrementAndGet())
+            }
+        }
     }
 
     private fun enqueueJob(metaFile: File, rawFile: File) {
@@ -109,33 +127,7 @@ class RawToJpegPipeline(
 
         worker.execute {
             try {
-                val p = metaFile.readText().trim().split(",")
-                if (p.size >= 13 && rawFile.exists()) {
-                    val t0 = System.currentTimeMillis()
-                    val rawBytes = rawFile.readBytes()
-                    val bl = floatArrayOf(p[4].toFloat(), p[5].toFloat(), p[6].toFloat(), p[7].toFloat())
-                    val ccmVals = if (p.size >= 22) {
-                        FloatArray(9) { i -> p[13 + i].toFloat() }
-                    } else {
-                        floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
-                    }
-                    val name = developAndSaveGpu(
-                        rawBytes,
-                        p[0].toInt(),
-                        p[1].toInt(),
-                        p[2].toInt(),
-                        p[3].toInt(),
-                        bl,
-                        p[8].toFloat(),
-                        p[9].toFloat(),
-                        p[10].toFloat(),
-                        p[11].toFloat(),
-                        p[12].toInt(),
-                        ccmVals
-                    )
-                    Log.i(TAG, "RAW GPU developed $name in ${System.currentTimeMillis() - t0}ms")
-                    if (name != null) onSaved(name)
-                }
+                processJob(metaFile, rawFile)
             } catch (t: Throwable) {
                 Log.e(TAG, "RAW GPU develop failed", t)
             } finally {
@@ -143,6 +135,36 @@ class RawToJpegPipeline(
                 runCatching { metaFile.delete() }
                 onQueueChanged(pendingCount.decrementAndGet())
             }
+        }
+    }
+
+    private fun processJob(metaFile: File, rawFile: File) {
+        val p = metaFile.readText().trim().split(",")
+        if (p.size >= 13 && rawFile.exists()) {
+            val t0 = System.currentTimeMillis()
+            val rawBytes = rawFile.readBytes()
+            val bl = floatArrayOf(p[4].toFloat(), p[5].toFloat(), p[6].toFloat(), p[7].toFloat())
+            val ccmVals = if (p.size >= 22) {
+                FloatArray(9) { i -> p[13 + i].toFloat() }
+            } else {
+                floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+            }
+            val name = developAndSaveGpu(
+                rawBytes,
+                p[0].toInt(),
+                p[1].toInt(),
+                p[2].toInt(),
+                p[3].toInt(),
+                bl,
+                p[8].toFloat(),
+                p[9].toFloat(),
+                p[10].toFloat(),
+                p[11].toFloat(),
+                p[12].toInt(),
+                ccmVals
+            )
+            Log.i(TAG, "RAW GPU developed $name in ${System.currentTimeMillis() - t0}ms")
+            if (name != null) onSaved(name)
         }
     }
 
