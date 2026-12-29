@@ -37,6 +37,8 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewOutlineProvider
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
@@ -59,6 +61,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var modePhotoIcon: ImageView
     private lateinit var modeVideoIcon: ImageView
     private lateinit var flipButton: ImageView
+    private lateinit var shutterRipple: View
     private lateinit var shutterButton: View
     private lateinit var statusText: TextView
 
@@ -140,6 +143,7 @@ class MainActivity : AppCompatActivity() {
         modePhotoIcon = findViewById(R.id.modePhotoIcon)
         modeVideoIcon = findViewById(R.id.modeVideoIcon)
         flipButton = findViewById(R.id.flipButton)
+        shutterRipple = findViewById(R.id.shutterRipple)
         shutterButton = findViewById(R.id.shutterButton)
         statusText = findViewById(R.id.statusText)
 
@@ -213,6 +217,41 @@ class MainActivity : AppCompatActivity() {
             }
             closeCamera()
             openCameraIfReady()
+        }
+
+        shutterButton.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    v.animate().cancel()
+                    v.animate()
+                        .scaleX(0.82f)
+                        .scaleY(0.82f)
+                        .alpha(0.85f)
+                        .setDuration(45)
+                        .start()
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
+                    v.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .alpha(1f)
+                        .setDuration(110)
+                        .start()
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    v.animate().cancel()
+                    v.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .alpha(1f)
+                        .setDuration(140)
+                        .setInterpolator(OvershootInterpolator(2.2f))
+                        .start()
+                }
+            }
+            false
         }
 
         shutterButton.setOnClickListener {
@@ -504,14 +543,40 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playShutterFeedback() {
+        // Spring rebound (handles volume-key triggers too, not just touch)
         shutterButton.animate().cancel()
-        shutterButton.scaleX = 0.88f
-        shutterButton.scaleY = 0.88f
-        shutterButton.animate().scaleX(1f).scaleY(1f).setDuration(110).start()
+        shutterButton.scaleX = 0.80f
+        shutterButton.scaleY = 0.80f
+        shutterButton.alpha = 0.85f
+        shutterButton.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(150)
+            .setInterpolator(OvershootInterpolator(2.4f))
+            .start()
 
+        // Expanding ring pulse behind the shutter
+        shutterRipple.animate().cancel()
+        shutterRipple.scaleX = 1f
+        shutterRipple.scaleY = 1f
+        shutterRipple.alpha = 0.75f
+        shutterRipple.animate()
+            .scaleX(1.38f)
+            .scaleY(1.38f)
+            .alpha(0f)
+            .setDuration(190)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        // Crisp dark mechanical shutter blink
         shutterFlash.animate().cancel()
-        shutterFlash.alpha = 0.55f
-        shutterFlash.animate().alpha(0f).setDuration(120).start()
+        shutterFlash.alpha = 0.65f
+        shutterFlash.animate()
+            .alpha(0f)
+            .setDuration(90)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     private fun takePhoto() {
