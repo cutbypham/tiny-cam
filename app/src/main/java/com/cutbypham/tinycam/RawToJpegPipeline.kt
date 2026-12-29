@@ -67,9 +67,16 @@ class RawToJpegPipeline(
 
         val cfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
             ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+        val dynBl = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
         val blackPattern = characteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
         val whiteLevel = (characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
-        val bl = FloatArray(4) { i -> (blackPattern?.getOffsetForIndex(i % 2, i / 2) ?: 0).toFloat() }
+        val bl = FloatArray(4) { i ->
+            when {
+                dynBl != null && dynBl.size >= 4 && dynBl[i] > 0f -> dynBl[i]
+                else -> (blackPattern?.getOffsetForIndex(i % 2, i / 2) ?: 0).toFloat()
+            }
+        }
+        Log.i(TAG, "RAW meta: ${width}x$height cfa=$cfa wl=$whiteLevel bl=${bl.joinToString("/")} dynBl=${dynBl?.joinToString("/")}")
         val wb = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
         val wbR = wb?.red ?: 1.8f
         val wbG = ((wb?.greenEven ?: 1.0f) + (wb?.greenOdd ?: 1.0f)) * 0.5f
@@ -201,7 +208,10 @@ class RawToJpegPipeline(
         val evGain = if (sCount > 16) {
             gSamples.sort(0, sCount)
             val median = max(gSamples[sCount / 2], 0.015f)
-            (0.18f / median).coerceIn(1.5f, 10.0f)
+            val p01 = gSamples[(sCount / 100).coerceAtLeast(0)]
+            val gain = (0.18f / median).coerceIn(1.0f, 10.0f)
+            Log.i(TAG, "RAW stats: p01=$p01 p50=$median evGain=$gain")
+            gain
         } else {
             3.2f
         }
