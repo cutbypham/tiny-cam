@@ -91,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     private var flashMode = FLASH_OFF
     private var hasFlash = false
     private var deviceOrientationDeg = 0
+    private var lastUiRotationDeg = 0f
     private var orientationListener: OrientationEventListener? = null
     private var activeRecorder: HevcUnprocessedRecorder? = null
     private var rawPipeline: RawToJpegPipeline? = null
@@ -331,11 +332,15 @@ class MainActivity : AppCompatActivity() {
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
-                deviceOrientationDeg = when {
+                val newDeg = when {
                     orientation in 45..134 -> 90
                     orientation in 135..224 -> 180
                     orientation in 225..314 -> 270
                     else -> 0
+                }
+                if (newDeg != deviceOrientationDeg) {
+                    deviceOrientationDeg = newDeg
+                    animateUiRotation(newDeg)
                 }
             }
         }
@@ -858,6 +863,28 @@ class MainActivity : AppCompatActivity() {
         return sizes.filter { s ->
             abs(s.width.toDouble() / s.height.toDouble() - (4.0 / 3.0)) < 0.03
         }.maxByOrNull { it.width * it.height } ?: sizes.maxBy { it.width * it.height }
+    }
+
+    private fun animateUiRotation(deviceDeg: Int) {
+        val desired = when (deviceDeg) {
+            90 -> -90f
+            180 -> 180f
+            270 -> 90f
+            else -> 0f
+        }
+        if (desired == lastUiRotationDeg) return
+        lastUiRotationDeg = desired
+        val views = listOf(flipButton, modePhotoIcon, modeVideoIcon, wbToggle, flashToggle, statusText)
+        for (v in views) {
+            val cur = v.rotation
+            val delta = ((desired - cur) % 360f + 540f) % 360f - 180f
+            v.animate().cancel()
+            v.animate()
+                .rotation(cur + delta)
+                .setDuration(200)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        }
     }
 
     private fun computeJpegRotation(): Int {
