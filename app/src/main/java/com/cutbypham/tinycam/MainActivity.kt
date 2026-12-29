@@ -2,6 +2,8 @@ package com.cutbypham.tinycam
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -65,6 +67,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var flipButton: ImageView
     private lateinit var shutterRipple: View
     private lateinit var shutterButton: View
+    private lateinit var qrPill: TextView
     private lateinit var statusText: TextView
 
     private lateinit var cameraManager: CameraManager
@@ -95,6 +98,8 @@ class MainActivity : AppCompatActivity() {
     private var orientationListener: OrientationEventListener? = null
     private var activeRecorder: HevcUnprocessedRecorder? = null
     private var rawPipeline: RawToJpegPipeline? = null
+    private var qrScanner: QrScannerHelper? = null
+    private var activeQrText: String? = null
     private val uiHandler = Handler(android.os.Looper.getMainLooper())
     private val holdRecordRunnable = Runnable {
         if (!isVideoMode && activeRecorder == null) {
@@ -164,7 +169,39 @@ class MainActivity : AppCompatActivity() {
         flipButton = findViewById(R.id.flipButton)
         shutterRipple = findViewById(R.id.shutterRipple)
         shutterButton = findViewById(R.id.shutterButton)
+        qrPill = findViewById(R.id.qrPill)
         statusText = findViewById(R.id.statusText)
+
+        qrPill.setOnClickListener {
+            val text = activeQrText ?: return@setOnClickListener
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            if (text.startsWith("http://", ignoreCase = true) || text.startsWith("https://", ignoreCase = true)) {
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(text))) }
+            } else {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("QR", text))
+                qrPill.text = "Copied"
+                uiHandler.postDelayed({
+                    if (activeQrText == text) qrPill.text = text
+                }, 1000L)
+            }
+        }
+
+        qrScanner = QrScannerHelper(
+            surfaceView = previewSurface,
+            shouldScan = { !isVideoMode && activeRecorder == null },
+            onResult = { text ->
+                runOnUiThread {
+                    activeQrText = text
+                    if (text != null && !isVideoMode && activeRecorder == null) {
+                        qrPill.text = text
+                        qrPill.visibility = View.VISIBLE
+                    } else {
+                        qrPill.visibility = View.GONE
+                    }
+                }
+            }
+        )
 
         // Exact 3:4 portrait open-gate viewfinder frame
         viewfinderFrame.post {
@@ -220,6 +257,7 @@ class MainActivity : AppCompatActivity() {
             if (activeRecorder != null || isVideoMode) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             isVideoMode = true
+            qrPill.visibility = View.GONE
             updateModePill()
             updateShutterStyle()
             updateRepeatingRequest()
@@ -361,9 +399,11 @@ class MainActivity : AppCompatActivity() {
         startCameraThread()
         orientationListener?.enable()
         requestPermissionsAndOpen()
+        qrScanner?.start()
     }
 
     override fun onPause() {
+        qrScanner?.stop()
         orientationListener?.disable()
         stopActiveRecording()
         closeCamera()
@@ -372,6 +412,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        qrScanner?.release()
+        qrScanner = null
         stopActiveRecording()
         closeCamera()
         rawPipeline?.shutdown()
