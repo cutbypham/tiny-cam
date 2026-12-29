@@ -9,20 +9,27 @@ import android.media.Image
 import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
 /**
- * Crash-safe GPU RAW_SENSOR -> full-res 16 MP Natural JPEG (q95) developer queue.
- * Uses RawGpuDeveloper (GLES 3.0 Malvar-He-Cutler 5x5 demosaic + AgX-style hyperbolic DRT)
- * with zero Java 16M FloatArray/IntArray allocations, avoiding OOM and running ~10x faster.
+ * Two-stage GPU RAW_SENSOR -> JPEG (q95) developer queue.
+ * Stage 1 (gpuWorker): copies directly into pooled direct ByteBuffers, computes sparse WB/EV stats,
+ * and runs RawGpuDeveloper with zoom crop in Pass 1.
+ * Stage 2 (encodeWorker): compresses JPEG and writes to MediaStore so rapid shots never stall the GPU.
  */
 class RawToJpegPipeline(
     private val context: Context,
@@ -30,20 +37,69 @@ class RawToJpegPipeline(
     private val onSaved: (displayName: String) -> Unit
 ) {
     private val pendingCount = AtomicInteger(0)
+    private val inFlightBitmaps = Semaphore(2)
+    private val rawBufPool = ConcurrentLinkedQueue<ByteBuffer>()
     private val gpuDev = RawGpuDeveloper()
-    private val worker = Executors.newSingleThreadExecutor { r ->
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val gpuWorker = Executors.newSingleThreadExecutor { r ->
         Thread {
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
             r.run()
         }.apply { name = "TinyCam-RAW-GPU" }
+    }
+    private val encodeWorker = Executors.newSingleThreadExecutor { r ->
+        Thread {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            r.run()
+        }.apply { name = "TinyCam-JPEG-IO" }
     }
 
     private val queueDir: File by lazy {
         File(context.cacheDir, "raw_queue").apply { mkdirs() }
     }
 
+    private val trimRunnable = Runnable {
+        if (pendingCount.get() == 0) {
+            rawBufPool.clear()
+            gpuWorker.execute {
+                if (pendingCount.get() == 0) {
+                    gpuDev.trimMemory()
+                }
+            }
+        }
+    }
+
+    private fun acquireRawBuf(neededBytes: Int): ByteBuffer {
+        var buf = rawBufPool.poll()
+        if (buf == null || buf.capacity() < neededBytes) {
+            buf = ByteBuffer.allocateDirect(neededBytes).order(ByteOrder.LITTLE_ENDIAN)
+        }
+        buf.clear()
+        buf.limit(neededBytes)
+        return buf
+    }
+
+    private fun releaseRawBuf(buf: ByteBuffer) {
+        if (rawBufPool.size < 2) {
+            rawBufPool.offer(buf)
+        }
+    }
+
+    fun trimIdleResources() {
+        if (pendingCount.get() == 0) {
+            mainHandler.removeCallbacks(trimRunnable)
+            rawBufPool.clear()
+            gpuWorker.execute {
+                if (pendingCount.get() == 0) {
+                    gpuDev.trimMemory()
+                }
+            }
+        }
+    }
+
     fun resumePending() {
-        worker.execute {
+        gpuWorker.execute {
             val metaFiles = queueDir.listFiles { f -> f.extension == "meta" } ?: return@execute
             for (meta in metaFiles.sortedBy { it.name }) {
                 val rawFile = File(queueDir, "${meta.nameWithoutExtension}.raw")
@@ -51,7 +107,48 @@ class RawToJpegPipeline(
                     meta.delete()
                     continue
                 }
-                enqueueJob(meta, rawFile)
+                enqueueLegacyJob(meta, rawFile)
+            }
+        }
+    }
+
+    fun saveJpegBytes(bytes: ByteArray) {
+        encodeWorker.execute {
+            val name = "TC_${SimpleDateFormat(NAME_FMT, Locale.US).format(System.currentTimeMillis())}.jpg"
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                        put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TinyCam")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@execute
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    context.contentResolver.update(
+                        uri,
+                        ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
+                        null,
+                        null
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                        "TinyCam"
+                    ).apply { mkdirs() }
+                    val outFile = File(dir, name)
+                    outFile.writeBytes(bytes)
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(outFile.absolutePath),
+                        arrayOf("image/jpeg"),
+                        null
+                    )
+                }
+                onSaved(name)
+            }.onFailure {
+                Log.e(TAG, "JPEG save failed", it)
             }
         }
     }
@@ -67,9 +164,27 @@ class RawToJpegPipeline(
         val height = image.height
         val plane = image.planes[0]
         val rowStride = plane.rowStride
-        val rawBytes = ByteArray(plane.buffer.remaining())
-        plane.buffer.rewind()
-        plane.buffer.get(rawBytes)
+        val tightRowBytes = width * 2
+        val tightTotal = tightRowBytes * height
+        val rawBuf = acquireRawBuf(tightTotal)
+
+        val src = plane.buffer
+        src.rewind()
+        if (rowStride == tightRowBytes) {
+            val savedLimit = src.limit()
+            if (savedLimit > tightTotal) src.limit(tightTotal)
+            rawBuf.put(src)
+            src.limit(savedLimit)
+        } else {
+            val rowBuf = src.duplicate()
+            for (y in 0 until height) {
+                val start = y * rowStride
+                rowBuf.limit(start + tightRowBytes)
+                rowBuf.position(start)
+                rawBuf.put(rowBuf)
+            }
+        }
+        rawBuf.flip()
         image.close()
 
         val cfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
@@ -84,6 +199,7 @@ class RawToJpegPipeline(
             }
         }
         Log.i(TAG, "RAW meta: ${width}x$height cfa=$cfa wl=$whiteLevel bl=${bl.joinToString("/")} dynBl=${dynBl?.joinToString("/")}")
+
         val wb = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
         val wbR = wb?.red ?: 1.8f
         val wbG = ((wb?.greenEven ?: 1.0f) + (wb?.greenOdd ?: 1.0f)) * 0.5f
@@ -99,109 +215,129 @@ class RawToJpegPipeline(
             ccmVals[0] = 1f; ccmVals[4] = 1f; ccmVals[8] = 1f
         }
 
-        Log.i(TAG, "RAW meta: ${width}x$height cfa=$cfa wl=$whiteLevel bl=${bl.joinToString("/")} dynBl=${dynBl?.joinToString("/")}")
-
-        val stamp = "${System.currentTimeMillis()}"
-        val metaText = (listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees) + ccmVals.toList() + listOf(zoomRatio))
-            .joinToString(",")
+        mainHandler.removeCallbacks(trimRunnable)
         val count = pendingCount.incrementAndGet()
         onQueueChanged(count)
 
-        // Develop directly from in-memory rawBytes (skips writing+rereading 32MB on flash!)
-        // while keeping meta/raw files only for crash-resume if the app dies mid-shot.
-        worker.execute {
-            val rawFile = File(queueDir, "$stamp.raw")
-            val metaFile = File(queueDir, "$stamp.meta")
-            try {
-                rawFile.writeBytes(rawBytes)
-                metaFile.writeText(metaText)
-                val t0 = System.currentTimeMillis()
-                val name = developAndSaveGpu(
-                    rawBytes,
-                    width,
-                    height,
-                    rowStride,
-                    cfa,
-                    bl,
-                    whiteLevel,
-                    wbR,
-                    wbG,
-                    wbB,
-                    rotationDegrees,
-                    ccmVals,
-                    zoomRatio
-                )
-                Log.i(TAG, "RAW GPU developed $name in ${System.currentTimeMillis() - t0}ms")
-                if (name != null) onSaved(name)
-            } catch (t: Throwable) {
-                Log.e(TAG, "RAW GPU develop failed", t)
-            } finally {
-                runCatching { rawFile.delete() }
-                runCatching { metaFile.delete() }
-                onQueueChanged(pendingCount.decrementAndGet())
-            }
-        }
-    }
-
-    private fun enqueueJob(metaFile: File, rawFile: File) {
-        val count = pendingCount.incrementAndGet()
-        onQueueChanged(count)
-
-        worker.execute {
-            try {
-                processJob(metaFile, rawFile)
-            } catch (t: Throwable) {
-                Log.e(TAG, "RAW GPU develop failed", t)
-            } finally {
-                runCatching { rawFile.delete() }
-                runCatching { metaFile.delete() }
-                onQueueChanged(pendingCount.decrementAndGet())
-            }
-        }
-    }
-
-    private fun processJob(metaFile: File, rawFile: File) {
-        val p = metaFile.readText().trim().split(",")
-        if (p.size >= 13 && rawFile.exists()) {
+        gpuWorker.execute {
             val t0 = System.currentTimeMillis()
-            val rawBytes = rawFile.readBytes()
-            val bl = floatArrayOf(p[4].toFloat(), p[5].toFloat(), p[6].toFloat(), p[7].toFloat())
-            val ccmVals = if (p.size >= 22) {
-                FloatArray(9) { i -> p[13 + i].toFloat() }
-            } else {
-                floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+            var acquired = false
+            var bmp: Bitmap? = null
+            try {
+                inFlightBitmaps.acquire()
+                acquired = true
+                bmp = developToBitmap(
+                    rawBuf = rawBuf,
+                    width = width,
+                    height = height,
+                    cfa = cfa,
+                    blackLevel = bl,
+                    whiteLevel = whiteLevel,
+                    wbR = wbR,
+                    wbG = wbG,
+                    wbB = wbB,
+                    rotationDegrees = rotationDegrees,
+                    ccm = ccmVals,
+                    zoomRatio = zoomRatio
+                )
+            } catch (t: Throwable) {
+                Log.e(TAG, "RAW GPU develop failed", t)
+            } finally {
+                releaseRawBuf(rawBuf)
             }
-            val zoom = if (p.size >= 23) p[22].toFloat().coerceAtLeast(1.0f) else 1.0f
-            val name = developAndSaveGpu(
-                rawBytes,
-                p[0].toInt(),
-                p[1].toInt(),
-                p[2].toInt(),
-                p[3].toInt(),
-                bl,
-                p[8].toFloat(),
-                p[9].toFloat(),
-                p[10].toFloat(),
-                p[11].toFloat(),
-                p[12].toInt(),
-                ccmVals,
-                zoom
-            )
-            Log.i(TAG, "RAW GPU developed $name in ${System.currentTimeMillis() - t0}ms")
-            if (name != null) onSaved(name)
+
+            val developed = bmp
+            if (developed == null) {
+                if (acquired) inFlightBitmaps.release()
+                val left = pendingCount.decrementAndGet()
+                onQueueChanged(left)
+                if (left == 0) mainHandler.postDelayed(trimRunnable, IDLE_TRIM_MS)
+                return@execute
+            }
+
+            encodeWorker.execute {
+                try {
+                    val name = saveBitmapJpeg(developed)
+                    Log.i(TAG, "RAW GPU+JPEG $name in ${System.currentTimeMillis() - t0}ms")
+                    onSaved(name)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "RAW JPEG save failed", t)
+                } finally {
+                    developed.recycle()
+                    inFlightBitmaps.release()
+                    val left = pendingCount.decrementAndGet()
+                    onQueueChanged(left)
+                    if (left == 0) mainHandler.postDelayed(trimRunnable, IDLE_TRIM_MS)
+                }
+            }
+        }
+    }
+
+    private fun enqueueLegacyJob(metaFile: File, rawFile: File) {
+        val count = pendingCount.incrementAndGet()
+        onQueueChanged(count)
+
+        gpuWorker.execute {
+            try {
+                val p = metaFile.readText().trim().split(",")
+                if (p.size >= 13 && rawFile.exists()) {
+                    val w = p[0].toInt()
+                    val h = p[1].toInt()
+                    val rowStride = p[2].toInt()
+                    val bytes = rawFile.readBytes()
+                    val tightRow = w * 2
+                    val rawBuf = acquireRawBuf(tightRow * h)
+                    if (rowStride == tightRow) {
+                        rawBuf.put(bytes, 0, tightRow * h)
+                    } else {
+                        for (y in 0 until h) {
+                            rawBuf.put(bytes, y * rowStride, tightRow)
+                        }
+                    }
+                    rawBuf.flip()
+                    val bl = floatArrayOf(p[4].toFloat(), p[5].toFloat(), p[6].toFloat(), p[7].toFloat())
+                    val ccmVals = if (p.size >= 22) {
+                        FloatArray(9) { i -> p[13 + i].toFloat() }
+                    } else {
+                        floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+                    }
+                    val zoom = if (p.size >= 23) p[22].toFloat().coerceAtLeast(1.0f) else 1.0f
+                    val bmp = developToBitmap(
+                        rawBuf, w, h, p[3].toInt(), bl, p[8].toFloat(),
+                        p[9].toFloat(), p[10].toFloat(), p[11].toFloat(),
+                        p[12].toInt(), ccmVals, zoom
+                    )
+                    releaseRawBuf(rawBuf)
+                    if (bmp != null) {
+                        val name = saveBitmapJpeg(bmp)
+                        bmp.recycle()
+                        onSaved(name)
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Legacy RAW resume failed", t)
+            } finally {
+                runCatching { rawFile.delete() }
+                runCatching { metaFile.delete() }
+                onQueueChanged(pendingCount.decrementAndGet())
+            }
         }
     }
 
     fun shutdown() {
-        worker.execute { gpuDev.release() }
-        worker.shutdown()
+        mainHandler.removeCallbacks(trimRunnable)
+        gpuWorker.execute {
+            rawBufPool.clear()
+            gpuDev.release()
+        }
+        gpuWorker.shutdown()
+        encodeWorker.shutdown()
     }
 
-    private fun developAndSaveGpu(
-        rawBytes: ByteArray,
+    private fun developToBitmap(
+        rawBuf: ByteBuffer,
         width: Int,
         height: Int,
-        rowStride: Int,
         cfa: Int,
         blackLevel: FloatArray,
         whiteLevel: Float,
@@ -210,11 +346,11 @@ class RawToJpegPipeline(
         wbB: Float,
         rotationDegrees: Int,
         ccm: FloatArray,
-        zoomRatio: Float = 1.0f
-    ): String? {
+        zoomRatio: Float
+    ): Bitmap? {
         val invRange = 1f / max(1f, whiteLevel - blackLevel[0])
+        val rowBytes = width * 2
 
-        // Fast sparse sampling directly from rawBytes (no full-frame float array!)
         val p00: Int; val p01: Int; val p10: Int; val p11: Int
         when (cfa) {
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> { p00 = 0; p01 = 1; p10 = 1; p11 = 2 }
@@ -222,7 +358,6 @@ class RawToJpegPipeline(
             CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> { p00 = 1; p01 = 0; p10 = 2; p11 = 1 }
             else -> { p00 = 1; p01 = 2; p10 = 0; p11 = 1 }
         }
-        val kinds = intArrayOf(p00, p01, p10, p11)
 
         val maxSamples = (width / 16) * (height / 16) + 1
         val rSamples = FloatArray(maxSamples)
@@ -231,26 +366,41 @@ class RawToJpegPipeline(
         var sCount = 0
         var sumR = 0.0; var sumG = 0.0; var sumB = 0.0; var colorCount = 0
         val blIsZero = blackLevel.all { it <= 0f }
+        val bl0 = blackLevel[0]; val bl1 = blackLevel[1]; val bl2 = blackLevel[2]; val bl3 = blackLevel[3]
 
         for (y in 0 until height - 1 step 16) {
-            val r0 = y * rowStride
-            val r1 = (y + 1) * rowStride
+            val r0 = y * rowBytes
+            val r1 = (y + 1) * rowBytes
             for (x in 0 until width - 1 step 16) {
                 val b0 = r0 + (x shl 1)
                 val b1 = r1 + (x shl 1)
-                val v0 = max(0f, (((rawBytes[b0].toInt() and 0xFF) or ((rawBytes[b0 + 1].toInt() and 0xFF) shl 8)) - blackLevel[0]) * invRange)
-                val v1 = max(0f, (((rawBytes[b0 + 2].toInt() and 0xFF) or ((rawBytes[b0 + 3].toInt() and 0xFF) shl 8)) - blackLevel[1]) * invRange)
-                val v2 = max(0f, (((rawBytes[b1].toInt() and 0xFF) or ((rawBytes[b1 + 1].toInt() and 0xFF) shl 8)) - blackLevel[2]) * invRange)
-                val v3 = max(0f, (((rawBytes[b1 + 2].toInt() and 0xFF) or ((rawBytes[b1 + 3].toInt() and 0xFF) shl 8)) - blackLevel[3]) * invRange)
-                val vals = floatArrayOf(v0, v1, v2, v3)
+                val v0 = max(0f, ((rawBuf.getShort(b0).toInt() and 0xFFFF) - bl0) * invRange)
+                val v1 = max(0f, ((rawBuf.getShort(b0 + 2).toInt() and 0xFFFF) - bl1) * invRange)
+                val v2 = max(0f, ((rawBuf.getShort(b1).toInt() and 0xFFFF) - bl2) * invRange)
+                val v3 = max(0f, ((rawBuf.getShort(b1 + 2).toInt() and 0xFFFF) - bl3) * invRange)
+
                 var rVal = 0f; var gAvg = 0f; var bVal = 0f
-                for (i in 0..3) {
-                    when (kinds[i]) {
-                        0 -> { sumR += vals[i]; rVal = vals[i] }
-                        1 -> { sumG += vals[i] * 0.5; gAvg += vals[i] * 0.5f }
-                        2 -> { sumB += vals[i]; bVal = vals[i] }
-                    }
+                when (p00) {
+                    0 -> { sumR += v0; rVal = v0 }
+                    1 -> { sumG += v0 * 0.5; gAvg += v0 * 0.5f }
+                    else -> { sumB += v0; bVal = v0 }
                 }
+                when (p01) {
+                    0 -> { sumR += v1; rVal = v1 }
+                    1 -> { sumG += v1 * 0.5; gAvg += v1 * 0.5f }
+                    else -> { sumB += v1; bVal = v1 }
+                }
+                when (p10) {
+                    0 -> { sumR += v2; rVal = v2 }
+                    1 -> { sumG += v2 * 0.5; gAvg += v2 * 0.5f }
+                    else -> { sumB += v2; bVal = v2 }
+                }
+                when (p11) {
+                    0 -> { sumR += v3; rVal = v3 }
+                    1 -> { sumG += v3 * 0.5; gAvg += v3 * 0.5f }
+                    else -> { sumB += v3; bVal = v3 }
+                }
+
                 if (sCount < maxSamples) {
                     rSamples[sCount] = rVal
                     gSamples[sCount] = gAvg
@@ -261,9 +411,6 @@ class RawToJpegPipeline(
             }
         }
 
-        // If HAL reports both static & dynamic black level as 0 (e.g. Samsung S8 SCV36),
-        // estimate the hidden black pedestal PER CHANNEL (R/G/B) from the darkest 0.5% so
-        // R/B never clip to 0 and turn green.
         val effectiveBl = blackLevel.clone()
         var estBlackG = 0f
         val evGain = if (sCount > 16) {
@@ -275,8 +422,6 @@ class RawToJpegPipeline(
                 val blR = rSamples[idx005].coerceIn(0f, 0.06f)
                 val blG = gSamples[idx005].coerceIn(0f, 0.06f)
                 val blB = bSamples[idx005].coerceIn(0f, 0.06f)
-                // Use the COMMON minimum floor across R/G/B so we never kill one channel
-                // relative to the others (kills green/magenta shadow casts completely).
                 val commonBl = minOf(blR, blG, blB)
                 estBlackG = commonBl
                 for (i in 0..3) effectiveBl[i] = commonBl * whiteLevel
@@ -292,7 +437,6 @@ class RawToJpegPipeline(
             3.2f
         }
 
-        // Guard against bogus MediaTek flash WB gains (Matrix green fix)
         val rawRatioR = wbR / wbG
         val rawRatioB = wbB / wbG
         val ratioR: Float
@@ -309,16 +453,13 @@ class RawToJpegPipeline(
             ratioB = rawRatioB.coerceIn(0.8f, 3.0f)
         }
 
-        // Samsung S8 (bl==0) HAL sends slightly green-biased quantized WB/CCM on Android 9;
-        // nudge R (+4%) and B (+8%) to match true-to-eye neutral balance with the vivo.
         val s8CalR = if (blIsZero && ccm[4] > 1.2f) 1.04f else 1.0f
         val s8CalB = if (blIsZero && ccm[4] > 1.2f) 1.08f else 1.0f
 
-        val finalBmp = gpuDev.develop(
-            rawBytes = rawBytes,
+        return gpuDev.develop(
+            rawBuf = rawBuf,
             width = width,
             height = height,
-            rowStride = rowStride,
             cfa = cfa,
             blackLevel = effectiveBl,
             whiteLevel = whiteLevel,
@@ -328,9 +469,11 @@ class RawToJpegPipeline(
             ccm = ccm,
             rotationDegrees = rotationDegrees,
             zoomRatio = zoomRatio
-        ) ?: return null
+        )
+    }
 
-        val name = "TC_RAW_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())}.jpg"
+    private fun saveBitmapJpeg(finalBmp: Bitmap): String {
+        val name = "TC_RAW_${SimpleDateFormat(NAME_FMT, Locale.US).format(System.currentTimeMillis())}.jpg"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -365,11 +508,12 @@ class RawToJpegPipeline(
                 null
             )
         }
-        finalBmp.recycle()
         return name
     }
 
     companion object {
         private const val TAG = "RawToJpegPipeline"
+        private const val NAME_FMT = "yyyyMMdd_HHmmss_SSS"
+        private const val IDLE_TRIM_MS = 10_000L
     }
 }

@@ -1,17 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootContainer"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#000000"
     android:clipChildren="false"
     android:clipToPadding="false">
 
-    <FrameLayout
+    <com.cutbypham.tinycam.AspectRatioFrameLayout
         android:id="@+id/viewfinderFrame"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="top|center_horizontal"
-        android:layout_marginTop="88dp">
+        android:layout_marginTop="56dp">
 
         <SurfaceView
             android:id="@+id/previewSurface"
@@ -51,14 +52,53 @@
             android:background="@drawable/bg_focus_ring"
             android:clickable="false"
             android:focusable="false" />
-    </FrameLayout>
+    </com.cutbypham.tinycam.AspectRatioFrameLayout>
 
     <LinearLayout
+        android:id="@+id/topStartControls"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="16dp"
+        android:layout_marginTop="10dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/statusText"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="#88000000"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="6dp"
+            android:text=""
+            android:textColor="#FF5252"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/rawQueueBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_mode_pill"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="4dp"
+            android:text=""
+            android:textColor="#FFD60A"
+            android:textSize="11sp"
+            android:textStyle="bold"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/topControls"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="top|end"
-        android:layout_marginTop="34dp"
-        android:layout_marginEnd="24dp"
+        android:layout_marginTop="10dp"
+        android:layout_marginEnd="20dp"
         android:clipChildren="false"
         android:clipToPadding="false"
         android:gravity="center_vertical"
@@ -68,7 +108,7 @@
             android:id="@+id/flashToggle"
             android:layout_width="38dp"
             android:layout_height="38dp"
-            android:layout_marginEnd="14dp"
+            android:layout_marginEnd="10dp"
             android:background="@drawable/bg_gallery_thumb"
             android:contentDescription="@string/flash_off"
             android:padding="8dp"
@@ -78,11 +118,12 @@
         <TextView
             android:id="@+id/focusToggle"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="38dp"
             android:layout_marginEnd="10dp"
-            android:background="#88000000"
-            android:paddingHorizontal="12dp"
-            android:paddingVertical="6dp"
+            android:background="@drawable/bg_mode_pill"
+            android:gravity="center"
+            android:minWidth="48dp"
+            android:paddingHorizontal="14dp"
             android:text="AF"
             android:textColor="#FFFFFF"
             android:textSize="12sp"
@@ -92,35 +133,23 @@
         <TextView
             android:id="@+id/wbToggle"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:background="#88000000"
-            android:paddingHorizontal="12dp"
-            android:paddingVertical="6dp"
+            android:layout_height="38dp"
+            android:background="@drawable/bg_mode_pill"
+            android:gravity="center"
+            android:minWidth="48dp"
+            android:paddingHorizontal="14dp"
             android:text="@string/wb_auto"
             android:textColor="#FFFFFF"
             android:textSize="12sp"
             android:textStyle="bold" />
     </LinearLayout>
 
-    <TextView
-        android:id="@+id/statusText"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="top|start"
-        android:layout_margin="16dp"
-        android:background="#88000000"
-        android:paddingHorizontal="10dp"
-        android:paddingVertical="6dp"
-        android:text=""
-        android:textColor="#FF5252"
-        android:textSize="12sp"
-        android:visibility="gone" />
-
     <LinearLayout
+        android:id="@+id/controlsStack"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|center_horizontal"
-        android:layout_marginBottom="138dp"
+        android:layout_marginBottom="134dp"
         android:gravity="center_horizontal"
         android:orientation="vertical">
 
@@ -151,7 +180,7 @@
 
             <TextView
                 android:id="@+id/zoomBadge"
-                android:layout_width="38dp"
+                android:layout_width="42dp"
                 android:layout_height="wrap_content"
                 android:gravity="center"
                 android:text="1.0x"
@@ -163,7 +192,7 @@
                 android:id="@+id/zoomSeek"
                 android:layout_width="172dp"
                 android:layout_height="wrap_content"
-                android:max="100"
+                android:max="500"
                 android:progress="0"
                 android:progressDrawable="@drawable/bg_zoom_progress"
                 android:splitTrack="false"
@@ -182,19 +211,20 @@
             android:visibility="gone">
 
             <TextView
-                android:layout_width="38dp"
+                android:id="@+id/focusBadge"
+                android:layout_width="46dp"
                 android:layout_height="wrap_content"
                 android:gravity="center"
-                android:text="MF"
+                android:text="MF ∞"
                 android:textColor="#00FF66"
-                android:textSize="12sp"
+                android:textSize="11sp"
                 android:textStyle="bold" />
 
             <SeekBar
                 android:id="@+id/focusSeek"
                 android:layout_width="172dp"
                 android:layout_height="wrap_content"
-                android:max="100"
+                android:max="500"
                 android:progress="0"
                 android:progressDrawable="@drawable/bg_zoom_progress"
                 android:splitTrack="false"
@@ -203,6 +233,7 @@
     </LinearLayout>
 
     <LinearLayout
+        android:id="@+id/bottomBar"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom"

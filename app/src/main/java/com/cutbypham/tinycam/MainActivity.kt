@@ -4,43 +4,42 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
-import android.graphics.Outline
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.media.Image
 import android.media.ImageReader
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
-import android.provider.MediaStore
+import android.os.Looper
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
-import android.view.ViewOutlineProvider
+import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
@@ -50,15 +49,25 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import java.io.File
-import java.text.SimpleDateFormat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
+    private enum class RecState { IDLE, STARTING, RECORDING, STOPPING }
+
+    private lateinit var rootContainer: View
     private lateinit var viewfinderFrame: View
+    private lateinit var topStartControls: View
+    private lateinit var topControls: View
+    private lateinit var controlsStack: View
+    private lateinit var bottomBar: View
     private lateinit var previewSurface: SurfaceView
     private lateinit var gridOverlay: GridAndLevelView
     private lateinit var shutterFlash: View
@@ -69,6 +78,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var flashToggle: ImageView
     private lateinit var focusToggle: TextView
     private lateinit var focusBar: View
+    private lateinit var focusBadge: TextView
     private lateinit var focusSeek: SeekBar
     private lateinit var wbToggle: TextView
     private lateinit var modeToggle: View
@@ -79,13 +89,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var shutterButton: View
     private lateinit var qrPill: TextView
     private lateinit var statusText: TextView
+    private lateinit var rawQueueBadge: TextView
 
     private lateinit var cameraManager: CameraManager
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
+    private val recorderExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "TinyCam-RecCtrl")
+    }
 
+    // Camera2 thread-owned state
     private var cameraDevice: CameraDevice? = null
-    @Volatile
     private var isOpeningCamera = false
     private var captureSession: CameraCaptureSession? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
@@ -93,58 +107,84 @@ class MainActivity : AppCompatActivity() {
     private var cameraInputSurface: Surface? = null
     private var photoReader: ImageReader? = null
     private var usingRawCapture = false
-    private var activeLensFacing = CameraCharacteristics.LENS_FACING_BACK
-    private var streamSize = Size(2560, 1920)
+    private var streamSize = Size(1920, 1440)
     private var sensorOrientation = 90
+    private var fixedVideoFpsRange: Range<Int>? = null
+    private var defaultPhotoFpsRange: Range<Int>? = null
+    private var tapFocusActive = false
+    private var tapFocusWaitingLock = false
+    private var tapFocusRect: MeteringRectangle? = null
+    private var flashPrecapturePending = false
+    private var flashPrecaptureSawActive = false
 
-    private var isVideoMode = false
+    // Shared UI/Camera volatile state
+    @Volatile private var isActivityResumed = false
+    @Volatile private var activeLensFacing = CameraCharacteristics.LENS_FACING_BACK
+    @Volatile private var isVideoMode = false
+    @Volatile private var lockDaylightWb = false
+    @Volatile private var flashMode = FLASH_OFF
+    @Volatile private var hasFlash = false
+    @Volatile private var isManualFocus = false
+    @Volatile private var minFocusDistance = 0f
+    @Volatile private var manualFocusDistance = 0f
+    @Volatile private var lastAfFocusDistance = 0f
+    @Volatile private var zoomRatio = 1.0f
+    @Volatile private var maxZoomRatio = 4.0f
+    @Volatile private var deviceOrientationDeg = 0
+
+    // UI state
     private var isHoldRecording = false
     private var holdTriggered = false
-    private var lockDaylightWb = false
-    private var flashMode = FLASH_OFF
-    private var hasFlash = false
-    private var isManualFocus = false
-    private var minFocusDistance = 0f
-    private var manualFocusDistance = 0f
-    private var zoomRatio = 1.0f
-    private var maxZoomRatio = 4.0f
     private var lastZoomHalfTick = 2
-    private lateinit var scaleDetector: ScaleGestureDetector
-    private val hideFocusRingRunnable = Runnable {
-        focusRing.animate().cancel()
-        focusRing.animate().alpha(0f).setDuration(220).start()
-    }
-    private val resumeContinuousAfRunnable = Runnable {
-        if (!isManualFocus) {
-            previewRequestBuilder?.set(CaptureRequest.CONTROL_AF_REGIONS, null)
-            previewRequestBuilder?.set(CaptureRequest.CONTROL_AE_REGIONS, null)
-            updateRepeatingRequest()
-        }
-    }
-    private var deviceOrientationDeg = 0
     private var lastUiRotationDeg = 0f
+    private lateinit var scaleDetector: ScaleGestureDetector
     private var orientationListener: OrientationEventListener? = null
+    private var recState = RecState.IDLE
+    private var stopAfterStart = false
     private var activeRecorder: HevcUnprocessedRecorder? = null
     private var rawPipeline: RawToJpegPipeline? = null
     private var qrScanner: QrScannerHelper? = null
     private var activeQrText: String? = null
-    private val uiHandler = Handler(android.os.Looper.getMainLooper())
+    private var lutProcessor: LutSurfaceProcessor? = null
+    private var recordingStartMs = 0L
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val hideFocusRingRunnable = Runnable {
+        focusRing.animate().cancel()
+        focusRing.animate().alpha(0f).setDuration(220).start()
+    }
+    private val repeatingUpdateRunnable = Runnable {
+        updateRepeatingRequestOnCameraThread()
+    }
+    private val resumeContinuousAfRunnable = Runnable {
+        tapFocusActive = false
+        tapFocusWaitingLock = false
+        tapFocusRect = null
+        if (!isManualFocus) {
+            updateRepeatingRequestOnCameraThread()
+        }
+    }
+    private val flashPrecaptureTimeoutRunnable = Runnable {
+        if (flashPrecapturePending) {
+            flashPrecapturePending = false
+            fireFlashStillCaptureOnCameraThread()
+        }
+    }
     private val holdRecordRunnable = Runnable {
-        if (!isVideoMode && activeRecorder == null) {
+        if (!isVideoMode && recState == RecState.IDLE) {
             holdTriggered = true
             isHoldRecording = true
             shutterButton.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-            toggleVideo()
-            if (activeRecorder == null) {
+            startVideoRecording()
+            if (recState == RecState.IDLE) {
                 isHoldRecording = false
                 holdTriggered = false
             }
         }
     }
-    private var recordingStartMs = 0L
     private val timerRunnable = object : Runnable {
         override fun run() {
-            if (activeRecorder == null) return
+            if (recState != RecState.STARTING && recState != RecState.RECORDING) return
             val elapsedSec = ((System.currentTimeMillis() - recordingStartMs) / 1000L).toInt()
             val mm = elapsedSec / 60
             val ss = elapsedSec % 60
@@ -152,11 +192,53 @@ class MainActivity : AppCompatActivity() {
             uiHandler.postDelayed(this, 1000L)
         }
     }
-    private var loadedLut: CubeLut? = null
-    private var lutProcessor: LutSurfaceProcessor? = null
-    private var lastCapturedUri: Uri? = null
-    private var lastCapturedMime: String = "image/jpeg"
-    private var pendingCaptureCount = 0
+
+    // Single repeating CaptureCallback for live AF distance, PDAF lock confirm & flash precapture
+    private val repeatingCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { d ->
+                if (d >= 0f) lastAfFocusDistance = d
+            }
+
+            if (tapFocusWaitingLock) {
+                val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                if (afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                    afState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                ) {
+                    tapFocusWaitingLock = false
+                    val locked = (afState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED)
+                    runOnUiThread { onFocusLockResult(locked) }
+                    cameraHandler?.let { h ->
+                        h.removeCallbacks(resumeContinuousAfRunnable)
+                        h.postDelayed(resumeContinuousAfRunnable, 3000L)
+                    }
+                }
+            }
+
+            if (flashPrecapturePending) {
+                val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+                    flashPrecaptureSawActive = true
+                }
+                if (aeState == null ||
+                    aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                    (flashPrecaptureSawActive && (
+                        aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+                        ))
+                ) {
+                    flashPrecapturePending = false
+                    flashPrecaptureSawActive = false
+                    cameraHandler?.removeCallbacks(flashPrecaptureTimeoutRunnable)
+                    fireFlashStillCaptureOnCameraThread()
+                }
+            }
+        }
+    }
 
     // Match RAW Image timestamps with TotalCaptureResult metadata
     private val pendingRawResults = ConcurrentHashMap<Long, TotalCaptureResult>()
@@ -178,7 +260,12 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        rootContainer = findViewById(R.id.rootContainer)
         viewfinderFrame = findViewById(R.id.viewfinderFrame)
+        topStartControls = findViewById(R.id.topStartControls)
+        topControls = findViewById(R.id.topControls)
+        controlsStack = findViewById(R.id.controlsStack)
+        bottomBar = findViewById(R.id.bottomBar)
         previewSurface = findViewById(R.id.previewSurface)
         gridOverlay = findViewById(R.id.gridOverlay)
         shutterFlash = findViewById(R.id.shutterFlash)
@@ -189,61 +276,9 @@ class MainActivity : AppCompatActivity() {
         flashToggle = findViewById(R.id.flashToggle)
         focusToggle = findViewById(R.id.focusToggle)
         focusBar = findViewById(R.id.focusBar)
+        focusBadge = findViewById(R.id.focusBadge)
         focusSeek = findViewById(R.id.focusSeek)
-
-        focusToggle.setOnClickListener {
-            if (minFocusDistance <= 0f) return@setOnClickListener
-            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            isManualFocus = !isManualFocus
-            updateFocusUi()
-            updateRepeatingRequest()
-        }
-
-        focusSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
-                if (!fromUser || !isManualFocus) return
-                // 0 = infinity (0.0 diopters), 100 = closest macro (minFocusDistance diopters)
-                manualFocusDistance = minFocusDistance * (progress / 100f)
-                updateRepeatingRequest()
-            }
-            override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
-        })
-
-        zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                val next = 1.0f + (maxZoomRatio - 1.0f) * (progress / 100f)
-                zoomRatio = next
-                zoomBadge.text = String.format(Locale.US, "%.1fx", next)
-                val halfStep = (next * 2f).toInt()
-                if (halfStep != lastZoomHalfTick) {
-                    lastZoomHalfTick = halfStep
-                    seekBar.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                }
-                updateRepeatingRequest()
-            }
-            override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
-        })
-
-        // Tap the 1.0x badge to snap right back to 1.0x
-        zoomBadge.setOnClickListener {
-            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            zoomRatio = 1.0f
-            lastZoomHalfTick = 2
-            zoomSeek.progress = 0
-            zoomBadge.text = "1.0x"
-            updateRepeatingRequest()
-        }
         wbToggle = findViewById(R.id.wbToggle)
-
-        flashToggle.setOnClickListener {
-            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            flashMode = (flashMode + 1) % 3
-            updateFlashLabel()
-            updateRepeatingRequest()
-        }
         modeToggle = findViewById(R.id.modeToggle)
         modePhotoIcon = findViewById(R.id.modePhotoIcon)
         modeVideoIcon = findViewById(R.id.modeVideoIcon)
@@ -252,6 +287,82 @@ class MainActivity : AppCompatActivity() {
         shutterButton = findViewById(R.id.shutterButton)
         qrPill = findViewById(R.id.qrPill)
         statusText = findViewById(R.id.statusText)
+        rawQueueBadge = findViewById(R.id.rawQueueBadge)
+
+        applyWindowInsets()
+
+        focusToggle.setOnClickListener {
+            val minD = minFocusDistance
+            if (minD <= 0f) return@setOnClickListener
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            val nextManual = !isManualFocus
+            isManualFocus = nextManual
+            if (nextManual) {
+                // Seamless AF -> MF handoff: seed slider from live lens focus distance
+                val seed = lastAfFocusDistance.coerceIn(0f, minD)
+                manualFocusDistance = seed
+                focusSeek.progress = ((seed / minD) * SEEK_MAX).toInt().coerceIn(0, SEEK_MAX_INT)
+                updateFocusBadge(seed)
+                cameraHandler?.post {
+                    tapFocusActive = false
+                    tapFocusWaitingLock = false
+                    tapFocusRect = null
+                }
+            }
+            updateFocusUi()
+            scheduleRepeatingUpdate()
+        }
+
+        focusSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser || !isManualFocus) return
+                qrScanner?.pauseFor(1200L)
+                val dist = minFocusDistance * (progress / SEEK_MAX)
+                manualFocusDistance = dist
+                updateFocusBadge(dist)
+                scheduleRepeatingUpdate()
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar) {
+                qrScanner?.pauseFor(1200L)
+            }
+            override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+        })
+
+        zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                qrScanner?.pauseFor(1200L)
+                val next = 1.0f + (maxZoomRatio - 1.0f) * (progress / SEEK_MAX)
+                zoomRatio = next
+                zoomBadge.text = String.format(Locale.US, "%.1fx", next)
+                val halfStep = (next * 2f).toInt()
+                if (halfStep != lastZoomHalfTick) {
+                    lastZoomHalfTick = halfStep
+                    seekBar.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                }
+                scheduleRepeatingUpdate()
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar) {
+                qrScanner?.pauseFor(1200L)
+            }
+            override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+        })
+
+        zoomBadge.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            zoomRatio = 1.0f
+            lastZoomHalfTick = 2
+            zoomSeek.progress = 0
+            zoomBadge.text = "1.0x"
+            scheduleRepeatingUpdate()
+        }
+
+        flashToggle.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            flashMode = (flashMode + 1) % 3
+            updateFlashLabel()
+            scheduleRepeatingUpdate()
+        }
 
         qrPill.setOnClickListener {
             val text = activeQrText ?: return@setOnClickListener
@@ -270,11 +381,11 @@ class MainActivity : AppCompatActivity() {
 
         qrScanner = QrScannerHelper(
             surfaceView = previewSurface,
-            shouldScan = { !isVideoMode && activeRecorder == null },
+            shouldScan = { !isVideoMode && recState == RecState.IDLE },
             onResult = { text ->
                 runOnUiThread {
                     activeQrText = text
-                    if (text != null && !isVideoMode && activeRecorder == null) {
+                    if (text != null && !isVideoMode && recState == RecState.IDLE) {
                         val isUrl = text.startsWith("http://", ignoreCase = true) ||
                             text.startsWith("https://", ignoreCase = true)
                         qrPill.text = if (isUrl) "↗ $text" else "⧉ $text"
@@ -294,38 +405,26 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        // Exact 3:4 portrait open-gate viewfinder frame
-        viewfinderFrame.post {
-            val w = (viewfinderFrame.parent as View).width
-            if (w > 0) {
-                val lp = viewfinderFrame.layoutParams
-                lp.width = w
-                lp.height = (w * 4) / 3
-                viewfinderFrame.layoutParams = lp
-            }
-        }
-
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         lockDaylightWb = prefs.getBoolean(KEY_LOCK_DAYLIGHT_WB, false)
         wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
 
-        loadedLut = runCatching {
-            CubeLut.fromAsset(this, "luts/cbp_natural_android_srgb_33.cube")
-        }.onFailure {
-            Log.e(TAG, "Failed to load LUT asset", it)
-        }.getOrNull()
-        lutProcessor = LutSurfaceProcessor(loadedLut).also {
-            it.lutEnabled = loadedLut != null
-        }
+        // LUT loads asynchronously on TinyCam-GL thread (zero UI-thread I/O)
+        lutProcessor = LutSurfaceProcessor(this, "luts/cbp_natural_android_srgb_33.cube")
 
         rawPipeline = RawToJpegPipeline(
             context = this,
             onQueueChanged = { pending ->
-                pendingCaptureCount = pending
+                runOnUiThread {
+                    if (pending > 0) {
+                        rawQueueBadge.text = "RAW $pending"
+                        rawQueueBadge.visibility = View.VISIBLE
+                    } else {
+                        rawQueueBadge.visibility = View.GONE
+                    }
+                }
             },
-            onSaved = { _ ->
-                // Silent background save for instant UI feel.
-            }
+            onSaved = { _ -> }
         ).also { it.resumePending() }
 
         wbToggle.setOnClickListener {
@@ -333,43 +432,56 @@ class MainActivity : AppCompatActivity() {
             lockDaylightWb = !lockDaylightWb
             prefs.edit().putBoolean(KEY_LOCK_DAYLIGHT_WB, lockDaylightWb).apply()
             wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
-            updateRepeatingRequest()
+            scheduleRepeatingUpdate()
         }
 
         modePhotoIcon.setOnClickListener {
-            if (activeRecorder != null || !isVideoMode) return@setOnClickListener
+            if (recState != RecState.IDLE || !isVideoMode) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             isVideoMode = false
             updateModePill()
-            updateShutterStyle()
-            updateRepeatingRequest()
+            updateShutterStyle(recording = false)
+            cameraHandler?.post {
+                tapFocusActive = false
+                tapFocusWaitingLock = false
+                tapFocusRect = null
+                updateRepeatingRequestOnCameraThread()
+            }
         }
         modeVideoIcon.setOnClickListener {
-            if (activeRecorder != null || isVideoMode) return@setOnClickListener
+            if (recState != RecState.IDLE || isVideoMode) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             isVideoMode = true
             qrPill.visibility = View.GONE
             updateModePill()
-            updateShutterStyle()
-            updateRepeatingRequest()
+            updateShutterStyle(recording = false)
+            cameraHandler?.post {
+                tapFocusActive = false
+                tapFocusWaitingLock = false
+                tapFocusRect = null
+                updateRepeatingRequestOnCameraThread()
+            }
         }
         updateModePill()
 
         flipButton.setOnClickListener {
-            if (activeRecorder != null) return@setOnClickListener
+            if (recState != RecState.IDLE) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             activeLensFacing = if (activeLensFacing == CameraCharacteristics.LENS_FACING_BACK) {
                 CameraCharacteristics.LENS_FACING_FRONT
             } else {
                 CameraCharacteristics.LENS_FACING_BACK
             }
-            closeCamera()
-            openCameraIfReady()
+            val h = cameraHandler ?: return@setOnClickListener
+            h.post {
+                closeCameraOnCameraThread()
+                openCameraOnCameraThread()
+            }
         }
 
         shutterButton.setOnTouchListener { v, event ->
             when (event.actionMasked) {
-                android.view.MotionEvent.ACTION_DOWN -> {
+                MotionEvent.ACTION_DOWN -> {
                     holdTriggered = false
                     v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     v.animate().cancel()
@@ -379,18 +491,18 @@ class MainActivity : AppCompatActivity() {
                         .alpha(0.85f)
                         .setDuration(45)
                         .start()
-                    if (!isVideoMode && activeRecorder == null) {
+                    if (!isVideoMode && recState == RecState.IDLE) {
                         uiHandler.removeCallbacks(holdRecordRunnable)
                         uiHandler.postDelayed(holdRecordRunnable, HOLD_RECORD_DELAY_MS)
                     }
                     false
                 }
-                android.view.MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_CANCEL -> {
                     uiHandler.removeCallbacks(holdRecordRunnable)
                     if (isHoldRecording) {
                         isHoldRecording = false
                         holdTriggered = false
-                        stopActiveRecording()
+                        stopVideoRecording()
                     }
                     v.animate().cancel()
                     v.animate()
@@ -401,7 +513,7 @@ class MainActivity : AppCompatActivity() {
                         .start()
                     false
                 }
-                android.view.MotionEvent.ACTION_UP -> {
+                MotionEvent.ACTION_UP -> {
                     uiHandler.removeCallbacks(holdRecordRunnable)
                     v.animate().cancel()
                     v.animate()
@@ -414,8 +526,8 @@ class MainActivity : AppCompatActivity() {
                     if (isHoldRecording || holdTriggered) {
                         isHoldRecording = false
                         holdTriggered = false
-                        stopActiveRecording()
-                        true // consume so onClick doesn't snap a photo on release
+                        stopVideoRecording()
+                        true
                     } else {
                         false
                     }
@@ -438,11 +550,13 @@ class MainActivity : AppCompatActivity() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val next = (zoomRatio * detector.scaleFactor).coerceIn(1.0f, maxZoomRatio)
                 if (abs(next - zoomRatio) > 0.005f) {
+                    qrScanner?.pauseFor(1200L)
                     zoomRatio = next
                     showZoomBadge(next)
-                    val pct = (((next - 1.0f) / (maxZoomRatio - 1.0f).coerceAtLeast(0.01f)) * 100f).toInt().coerceIn(0, 100)
+                    val pct = (((next - 1.0f) / (maxZoomRatio - 1.0f).coerceAtLeast(0.01f)) * SEEK_MAX)
+                        .toInt().coerceIn(0, SEEK_MAX_INT)
                     zoomSeek.progress = pct
-                    updateRepeatingRequest()
+                    scheduleRepeatingUpdate()
                 }
                 return true
             }
@@ -451,11 +565,15 @@ class MainActivity : AppCompatActivity() {
         previewSurface.setOnTouchListener { v, event ->
             val wasScaling = scaleDetector.isInProgress
             scaleDetector.onTouchEvent(event)
-            if (!wasScaling && !scaleDetector.isInProgress && event.actionMasked == android.view.MotionEvent.ACTION_UP && event.pointerCount == 1) {
+            if (!wasScaling && !scaleDetector.isInProgress &&
+                event.actionMasked == MotionEvent.ACTION_UP && event.pointerCount == 1
+            ) {
                 if (!isManualFocus) {
                     v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     showFocusRing(event.x, event.y)
-                    triggerTapToFocus(event.x / v.width.coerceAtLeast(1), event.y / v.height.coerceAtLeast(1))
+                    val nx = event.x / v.width.coerceAtLeast(1)
+                    val ny = event.y / v.height.coerceAtLeast(1)
+                    cameraHandler?.post { triggerTapToFocusOnCameraThread(nx, ny) }
                 }
             }
             true
@@ -477,9 +595,12 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        // Hysteresis (+/-15 deg dead-zone around 45/135/225/315) so icons never jitter
         orientationListener = object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
+                val diff = abs(((orientation - deviceOrientationDeg) % 360 + 540) % 360 - 180)
+                if (diff <= 60) return
                 val newDeg = when {
                     orientation in 45..134 -> 90
                     orientation in 135..224 -> 180
@@ -491,6 +612,41 @@ class MainActivity : AppCompatActivity() {
                     animateUiRotation(newDeg)
                 }
             }
+        }
+    }
+
+    private fun applyWindowInsets() {
+        val baseTopStartMargin = (topStartControls.layoutParams as ViewGroup.MarginLayoutParams).topMargin
+        val baseTopControlsMargin = (topControls.layoutParams as ViewGroup.MarginLayoutParams).topMargin
+        val baseViewfinderMargin = (viewfinderFrame.layoutParams as ViewGroup.MarginLayoutParams).topMargin
+        val baseControlsBottomMargin = (controlsStack.layoutParams as ViewGroup.MarginLayoutParams).bottomMargin
+        val baseBottomBarPaddingBottom = bottomBar.paddingBottom
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            (topStartControls.layoutParams as ViewGroup.MarginLayoutParams).let { lp ->
+                lp.topMargin = baseTopStartMargin + bars.top
+                topStartControls.layoutParams = lp
+            }
+            (topControls.layoutParams as ViewGroup.MarginLayoutParams).let { lp ->
+                lp.topMargin = baseTopControlsMargin + bars.top
+                topControls.layoutParams = lp
+            }
+            (viewfinderFrame.layoutParams as ViewGroup.MarginLayoutParams).let { lp ->
+                lp.topMargin = baseViewfinderMargin + bars.top
+                viewfinderFrame.layoutParams = lp
+            }
+            (controlsStack.layoutParams as ViewGroup.MarginLayoutParams).let { lp ->
+                lp.bottomMargin = baseControlsBottomMargin + bars.bottom
+                controlsStack.layoutParams = lp
+            }
+            bottomBar.setPadding(
+                bottomBar.paddingLeft,
+                bottomBar.paddingTop,
+                bottomBar.paddingRight,
+                baseBottomBarPaddingBottom + bars.bottom
+            )
+            insets
         }
     }
 
@@ -506,6 +662,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         startCameraThread()
         orientationListener?.enable()
         requestPermissionsAndOpen()
@@ -513,19 +670,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        isActivityResumed = false
         qrScanner?.stop()
         orientationListener?.disable()
-        stopActiveRecording()
-        closeCamera()
-        stopCameraThread()
+        stopVideoRecording()
+        closeCameraAndStopThread()
+        rawPipeline?.trimIdleResources()
         super.onPause()
     }
 
     override fun onDestroy() {
         qrScanner?.release()
         qrScanner = null
-        stopActiveRecording()
-        closeCamera()
+        stopVideoRecording()
+        recorderExecutor.shutdown()
+        runCatching { recorderExecutor.awaitTermination(3, TimeUnit.SECONDS) }
         rawPipeline?.shutdown()
         rawPipeline = null
         lutProcessor?.release()
@@ -539,9 +698,25 @@ class MainActivity : AppCompatActivity() {
         cameraHandler = Handler(cameraThread!!.looper)
     }
 
-    private fun stopCameraThread() {
-        cameraThread?.quitSafely()
-        runCatching { cameraThread?.join(500) }
+    private fun closeCameraAndStopThread() {
+        val ht = cameraThread ?: return
+        val h = cameraHandler
+        if (h != null) {
+            h.removeCallbacksAndMessages(null)
+            val latch = CountDownLatch(1)
+            val posted = h.post {
+                try {
+                    closeCameraOnCameraThread()
+                } finally {
+                    latch.countDown()
+                }
+            }
+            if (posted) {
+                runCatching { latch.await(1000, TimeUnit.MILLISECONDS) }
+            }
+        }
+        ht.quitSafely()
+        runCatching { ht.join(500) }
         cameraThread = null
         cameraHandler = null
     }
@@ -557,40 +732,60 @@ class MainActivity : AppCompatActivity() {
         if (missing.isEmpty()) openCameraIfReady() else permissionLauncher.launch(missing.toTypedArray())
     }
 
-    @SuppressLint("MissingPermission")
     private fun openCameraIfReady() {
-        if (cameraDevice != null || isOpeningCamera) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        cameraHandler?.post { openCameraOnCameraThread() }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openCameraOnCameraThread() {
+        if (!isActivityResumed || cameraDevice != null || isOpeningCamera) return
         val handler = cameraHandler ?: return
         isOpeningCamera = true
 
-        val cameraId = findCameraId(activeLensFacing) ?: return
+        val cameraId = findCameraId(activeLensFacing) ?: run {
+            isOpeningCamera = false
+            return
+        }
         val chars = cameraManager.getCameraCharacteristics(cameraId)
         cameraCharacteristics = chars
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         minFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         isManualFocus = false
         manualFocusDistance = 0f
+        tapFocusActive = false
+        tapFocusWaitingLock = false
+        tapFocusRect = null
+        flashPrecapturePending = false
+
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        fixedVideoFpsRange = fpsRanges?.firstOrNull { it.lower == 30 && it.upper == 30 }
+
         maxZoomRatio = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f)
             .coerceIn(1.0f, 6.0f)
         zoomRatio = 1.0f
         lastZoomHalfTick = 2
+        hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         runOnUiThread {
             focusToggle.visibility = if (minFocusDistance > 0f) View.VISIBLE else View.GONE
             focusSeek.progress = 0
+            updateFocusBadge(0f)
             updateFocusUi()
             zoomSeek.progress = 0
             zoomBadge.text = "1.0x"
-        }
-        hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-        runOnUiThread {
             flashToggle.visibility = if (hasFlash) View.VISIBLE else View.GONE
             if (!hasFlash) flashMode = FLASH_OFF
             updateFlashLabel()
         }
 
-        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
-        val stSizes = map.getOutputSizes(SurfaceTexture::class.java) ?: return
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: run {
+            isOpeningCamera = false
+            return
+        }
+        val stSizes = map.getOutputSizes(SurfaceTexture::class.java) ?: run {
+            isOpeningCamera = false
+            return
+        }
         streamSize = chooseOpenGateVideoSize(stSizes)
 
         val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
@@ -613,31 +808,44 @@ class MainActivity : AppCompatActivity() {
             ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 2).apply {
                 setOnImageAvailableListener({ reader ->
                     val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
-                    saveJpegImage(img)
+                    val buf = img.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    img.close()
+                    rawPipeline?.saveJpegBytes(bytes)
                 }, handler)
             }
         }
 
-        cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-            override fun onOpened(device: CameraDevice) {
-                isOpeningCamera = false
-                cameraDevice = device
-                createCaptureSession(device)
-            }
+        runCatching {
+            cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    isOpeningCamera = false
+                    if (!isActivityResumed) {
+                        device.close()
+                        return
+                    }
+                    cameraDevice = device
+                    createCaptureSession(device)
+                }
 
-            override fun onDisconnected(device: CameraDevice) {
-                isOpeningCamera = false
-                device.close()
-                if (cameraDevice === device) cameraDevice = null
-            }
+                override fun onDisconnected(device: CameraDevice) {
+                    isOpeningCamera = false
+                    device.close()
+                    if (cameraDevice === device) cameraDevice = null
+                }
 
-            override fun onError(device: CameraDevice, error: Int) {
-                isOpeningCamera = false
-                Log.e(TAG, "CameraDevice error: $error")
-                device.close()
-                if (cameraDevice === device) cameraDevice = null
-            }
-        }, handler)
+                override fun onError(device: CameraDevice, error: Int) {
+                    isOpeningCamera = false
+                    Log.e(TAG, "CameraDevice error: $error")
+                    device.close()
+                    if (cameraDevice === device) cameraDevice = null
+                }
+            }, handler)
+        }.onFailure {
+            isOpeningCamera = false
+            Log.e(TAG, "openCamera failed", it)
+        }
     }
 
     private fun createCaptureSession(device: CameraDevice) {
@@ -650,6 +858,7 @@ class MainActivity : AppCompatActivity() {
 
         val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
             addTarget(inSurface)
+            defaultPhotoFpsRange = get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
             applyCommonParams(this)
         }
         previewRequestBuilder = builder
@@ -659,9 +868,12 @@ class MainActivity : AppCompatActivity() {
             listOf(inSurface, reader.surface),
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    if (cameraDevice == null) return
+                    if (!isActivityResumed || cameraDevice == null) {
+                        runCatching { session.close() }
+                        return
+                    }
                     captureSession = session
-                    updateRepeatingRequest()
+                    updateRepeatingRequestOnCameraThread()
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -677,12 +889,22 @@ class MainActivity : AppCompatActivity() {
         if (isManualFocus && minFocusDistance > 0f) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, manualFocusDistance.coerceIn(0f, minFocusDistance))
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
         } else {
             builder.set(
                 CaptureRequest.CONTROL_AF_MODE,
-                if (isVideoMode) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                if (tapFocusActive) CaptureRequest.CONTROL_AF_MODE_AUTO
+                else if (isVideoMode) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                 else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             )
+            if (tapFocusActive && tapFocusRect != null) {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(tapFocusRect))
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(tapFocusRect))
+            } else {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, null)
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, null)
+            }
         }
         builder.set(
             CaptureRequest.CONTROL_AWB_MODE,
@@ -691,6 +913,13 @@ class MainActivity : AppCompatActivity() {
         )
         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+
+        // Lock CFR 30fps in Video mode for clean DaVinci Resolve timelines
+        if (isVideoMode && fixedVideoFpsRange != null) {
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fixedVideoFpsRange)
+        } else if (defaultPhotoFpsRange != null) {
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, defaultPhotoFpsRange)
+        }
 
         if (hasFlash && flashMode == FLASH_TORCH) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -719,22 +948,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateRepeatingRequest() {
+    private fun scheduleRepeatingUpdate() {
+        val h = cameraHandler ?: return
+        h.removeCallbacks(repeatingUpdateRunnable)
+        h.post(repeatingUpdateRunnable)
+    }
+
+    private fun updateRepeatingRequestOnCameraThread() {
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
         val handler = cameraHandler ?: return
         applyCommonParams(builder)
-        runCatching { session.setRepeatingRequest(builder.build(), null, handler) }
+        runCatching { session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler) }
     }
 
-    private fun triggerTapToFocus(normX: Float, normY: Float) {
+    private fun triggerTapToFocusOnCameraThread(rawNormX: Float, rawNormY: Float) {
+        if (isManualFocus) return
         val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
         val chars = cameraCharacteristics ?: return
         val handler = cameraHandler ?: return
         val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
 
-        // Map portrait view coords (0..1) to landscape sensor coords
+        val normX = if (activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT) 1f - rawNormX else rawNormX
+        val normY = rawNormY
+
         val sx: Float
         val sy: Float
         if (sensorOrientation == 90) {
@@ -748,11 +986,9 @@ class MainActivity : AppCompatActivity() {
             sy = normY
         }
 
-        if (isManualFocus) return
         val crop = builder.get(CaptureRequest.SCALER_CROP_REGION) ?: activeArray
         val cx = crop.left + (sx * crop.width()).toInt()
         val cy = crop.top + (sy * crop.height()).toInt()
-        // Slightly wider metering box (12% vs 8%) gives PDAF ~2.2x more texture to lock fast
         val half = (minOf(crop.width(), crop.height()) * 0.12f).toInt()
         val left = (cx - half).coerceIn(crop.left, crop.right - 2)
         val top = (cy - half).coerceIn(crop.top, crop.bottom - 2)
@@ -760,36 +996,27 @@ class MainActivity : AppCompatActivity() {
         val bottom = (top + half * 2).coerceAtMost(crop.bottom)
         val rect = MeteringRectangle(left, top, right - left, bottom - top, MeteringRectangle.METERING_WEIGHT_MAX)
 
-        uiHandler.removeCallbacks(resumeContinuousAfRunnable)
+        tapFocusActive = true
+        tapFocusWaitingLock = true
+        tapFocusRect = rect
+        handler.removeCallbacks(resumeContinuousAfRunnable)
+        // Safety fallback so CAF always resumes even if sensor never reports LOCKED
+        handler.postDelayed(resumeContinuousAfRunnable, 2500L)
+
         runCatching {
             builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
             builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-            // Cancel any stale sweep cleanly, then fire a crisp single AF sweep
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
             session.capture(builder.build(), null, handler)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-            session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(
-                    s: CameraCaptureSession,
-                    r: CaptureRequest,
-                    result: TotalCaptureResult
-                ) {
-                    val state = result.get(CaptureResult.CONTROL_AF_STATE)
-                    if (state == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
-                        state == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
-                    ) {
-                        uiHandler.postDelayed(resumeContinuousAfRunnable, 3000L)
-                    }
-                }
-            }, handler)
+            session.capture(builder.build(), null, handler)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-            session.setRepeatingRequest(builder.build(), null, handler)
+            session.setRepeatingRequest(builder.build(), repeatingCaptureCallback, handler)
         }
     }
 
     private fun playShutterFeedback() {
-        // Spring rebound (handles volume-key triggers too, not just touch)
         shutterButton.animate().cancel()
         shutterButton.scaleX = 0.80f
         shutterButton.scaleY = 0.80f
@@ -802,7 +1029,6 @@ class MainActivity : AppCompatActivity() {
             .setInterpolator(OvershootInterpolator(2.4f))
             .start()
 
-        // Expanding ring pulse behind the shutter
         shutterRipple.animate().cancel()
         shutterRipple.scaleX = 1f
         shutterRipple.scaleY = 1f
@@ -815,8 +1041,6 @@ class MainActivity : AppCompatActivity() {
             .setInterpolator(DecelerateInterpolator())
             .start()
 
-        // Unmistakable mirrorless shutter blink inside the 3:4 viewfinder
-        // (no SurfaceView scale animation, which forces compositor stalls on mid-range GPUs)
         shutterFlash.animate().cancel()
         shutterFlash.alpha = 0f
         shutterFlash.animate()
@@ -833,45 +1057,40 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun takePhoto() {
+        qrScanner?.pauseFor(1200L)
+        playShutterFeedback()
+        cameraHandler?.post {
+            val device = cameraDevice ?: return@post
+            val session = captureSession ?: return@post
+            val reader = photoReader ?: return@post
+            val handler = cameraHandler ?: return@post
+
+            if (hasFlash && flashMode == FLASH_ON) {
+                val preBuilder = previewRequestBuilder ?: return@post
+                flashPrecapturePending = true
+                flashPrecaptureSawActive = false
+                handler.removeCallbacks(flashPrecaptureTimeoutRunnable)
+                handler.postDelayed(flashPrecaptureTimeoutRunnable, 650L)
+                preBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                preBuilder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+                runCatching { session.capture(preBuilder.build(), null, handler) }
+                preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+                runCatching { session.setRepeatingRequest(preBuilder.build(), repeatingCaptureCallback, handler) }
+                return@post
+            }
+
+            executeStillCapture(device, session, reader, handler, withFlash = false)
+        }
+    }
+
+    private fun fireFlashStillCaptureOnCameraThread() {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val reader = photoReader ?: return
         val handler = cameraHandler ?: return
-        playShutterFeedback()
-
-        if (hasFlash && flashMode == FLASH_ON) {
-            // Run AE/AWB precapture so the camera meters the real flash before snapping (fixes pink/magenta tint).
-            val preBuilder = previewRequestBuilder ?: return
-            preBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
-            preBuilder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-            preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
-            session.capture(preBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
-                private var fired = false
-                private fun fireOnce() {
-                    if (fired) return
-                    fired = true
-                    preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
-                    executeStillCapture(device, session, reader, handler, withFlash = true)
-                    updateRepeatingRequest()
-                }
-                override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
-                    val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
-                    if (aeState == null ||
-                        aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-                        aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
-                        aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
-                    ) {
-                        fireOnce()
-                    }
-                }
-                override fun onCaptureSequenceCompleted(s: CameraCaptureSession, id: Int, fn: Long) {
-                    fireOnce()
-                }
-            }, handler)
-            return
-        }
-
-        executeStillCapture(device, session, reader, handler, withFlash = false)
+        executeStillCapture(device, session, reader, handler, withFlash = true)
+        updateRepeatingRequestOnCameraThread()
     }
 
     private fun executeStillCapture(
@@ -907,11 +1126,33 @@ class MainActivity : AppCompatActivity() {
                         submitRaw(img, result)
                     } else {
                         pendingRawResults[ts] = result
+                        prunePendingRawMaps()
                     }
+                }
+
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    failure: CaptureFailure
+                ) {
+                    prunePendingRawMaps()
                 }
             }, handler)
         } else {
             session.capture(captureBuilder.build(), null, handler)
+        }
+    }
+
+    private fun prunePendingRawMaps() {
+        if (pendingRawImages.size > 2) {
+            val oldest = pendingRawImages.keys.minOrNull()
+            if (oldest != null) {
+                runCatching { pendingRawImages.remove(oldest)?.close() }
+            }
+        }
+        if (pendingRawResults.size > 2) {
+            val oldest = pendingRawResults.keys.minOrNull()
+            if (oldest != null) pendingRawResults.remove(oldest)
         }
     }
 
@@ -922,6 +1163,7 @@ class MainActivity : AppCompatActivity() {
             submitRaw(image, result)
         } else {
             pendingRawImages[ts] = image
+            prunePendingRawMaps()
         }
     }
 
@@ -931,48 +1173,30 @@ class MainActivity : AppCompatActivity() {
         rawPipeline?.submit(image, chars, result, rot, zoomRatio)
     }
 
-    private fun saveJpegImage(image: Image) {
-        val buf = image.planes[0].buffer
-        val bytes = ByteArray(buf.remaining())
-        buf.get(bytes)
-        image.close()
-
-        val name = "TC_${SimpleDateFormat(NAME_FMT, Locale.US).format(System.currentTimeMillis())}.jpg"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TinyCam")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
-            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-            contentResolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
-                "TinyCam"
-            ).apply { mkdirs() }
-            val outFile = File(dir, name)
-            outFile.writeBytes(bytes)
-            MediaScannerConnection.scanFile(
-                this,
-                arrayOf(outFile.absolutePath),
-                arrayOf("image/jpeg"),
-                null
-            )
+    private fun toggleVideo() {
+        if (recState == RecState.IDLE) {
+            startVideoRecording()
+        } else if (recState == RecState.STARTING || recState == RecState.RECORDING) {
+            stopVideoRecording()
         }
     }
 
-    private fun toggleVideo() {
+    private fun startVideoRecording() {
         val processor = lutProcessor ?: return
-        if (activeRecorder != null) {
-            stopActiveRecording()
-            return
-        }
+        if (recState != RecState.IDLE) return
 
-        // Pick an HEVC dimension guaranteed supported by the device encoder (mt6781 caps height <= 2160)
+        recState = RecState.STARTING
+        stopAfterStart = false
+        recordingStartMs = System.currentTimeMillis()
+        statusText.text = "● 00:00"
+        statusText.visibility = View.VISIBLE
+        uiHandler.removeCallbacks(timerRunnable)
+        uiHandler.postDelayed(timerRunnable, 1000L)
+        updateShutterStyle(recording = true)
+        setControlsLockedForRecording(true)
+        recBorder.animate().cancel()
+        recBorder.animate().alpha(1f).setDuration(140).setInterpolator(DecelerateInterpolator()).start()
+
         val isPortraitSensor = (sensorOrientation == 90 || sensorOrientation == 270)
         val w = if (isPortraitSensor) 1440 else 1920
         val h = if (isPortraitSensor) 1920 else 1440
@@ -983,53 +1207,108 @@ class MainActivity : AppCompatActivity() {
             else -> 0
         }
         val recorder = HevcUnprocessedRecorder(
-            this,
-            w,
-            h,
+            context = this,
+            width = w,
+            height = h,
             fps = 30,
-            bitrate = 60_000_000,
+            bitrate = 35_000_000,
             orientationHint = videoHint
         )
-        try {
-            val encSurface = recorder.start { err ->
+
+        recorderExecutor.execute {
+            try {
+                val encSurface = recorder.start { err ->
+                    runOnUiThread {
+                        Log.e(TAG, "HEVC recorder error", err)
+                        Toast.makeText(this, "Recording error", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                if (stopAfterStart) {
+                    recorder.stop()
+                    runOnUiThread {
+                        stopAfterStart = false
+                        recState = RecState.IDLE
+                        resetRecordingUi()
+                    }
+                    return@execute
+                }
+                processor.attachRecordingSurface(encSurface, w, h)
+                activeRecorder = recorder
                 runOnUiThread {
-                    Log.e(TAG, "HEVC recorder error", err)
-                    Toast.makeText(this, "Recording error", Toast.LENGTH_SHORT).show()
+                    if (stopAfterStart) {
+                        recState = RecState.RECORDING
+                        stopVideoRecording()
+                    } else {
+                        recState = RecState.RECORDING
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed to start HEVC recorder", t)
+                runCatching { recorder.stop() }
+                runOnUiThread {
+                    recState = RecState.IDLE
+                    stopAfterStart = false
+                    resetRecordingUi()
+                    Toast.makeText(this, "Failed to start video", Toast.LENGTH_SHORT).show()
                 }
             }
-            processor.attachRecordingSurface(encSurface, w, h)
-            activeRecorder = recorder
-            recordingStartMs = System.currentTimeMillis()
-            statusText.text = "● 00:00"
-            statusText.visibility = View.VISIBLE
-            uiHandler.removeCallbacks(timerRunnable)
-            uiHandler.postDelayed(timerRunnable, 1000L)
-            updateShutterStyle(recording = true)
-            recBorder.animate().cancel()
-            recBorder.animate().alpha(1f).setDuration(140).setInterpolator(DecelerateInterpolator()).start()
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to start HEVC recorder", t)
-            recorder.stop()
-            Toast.makeText(this, "Failed to start video", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun stopActiveRecording() {
-        val existing = activeRecorder ?: return
-        uiHandler.removeCallbacks(timerRunnable)
-        lutProcessor?.detachRecordingSurface()
-        existing.stop()
+    private fun stopVideoRecording() {
+        when (recState) {
+            RecState.IDLE, RecState.STOPPING -> return
+            RecState.STARTING -> {
+                stopAfterStart = true
+                resetRecordingUi()
+                return
+            }
+            RecState.RECORDING -> Unit
+        }
+        recState = RecState.STOPPING
+        val existing = activeRecorder ?: run {
+            recState = RecState.IDLE
+            resetRecordingUi()
+            return
+        }
         activeRecorder = null
-        runOnUiThread {
-            statusText.visibility = View.GONE
-            updateShutterStyle(recording = false)
-            recBorder.animate().cancel()
-            recBorder.animate().alpha(0f).setDuration(120).setInterpolator(DecelerateInterpolator()).start()
+        resetRecordingUi()
+
+        recorderExecutor.execute {
+            lutProcessor?.detachRecordingSurface()
+            runCatching { existing.stop() }
+            runOnUiThread {
+                recState = RecState.IDLE
+                stopAfterStart = false
+            }
         }
     }
 
-    private fun closeCamera() {
+    private fun resetRecordingUi() {
+        uiHandler.removeCallbacks(timerRunnable)
+        statusText.visibility = View.GONE
+        updateShutterStyle(recording = false)
+        setControlsLockedForRecording(false)
+        recBorder.animate().cancel()
+        recBorder.animate().alpha(0f).setDuration(120).setInterpolator(DecelerateInterpolator()).start()
+    }
+
+    private fun setControlsLockedForRecording(locked: Boolean) {
+        val alpha = if (locked) 0.35f else 1f
+        modeToggle.isEnabled = !locked
+        modePhotoIcon.isEnabled = !locked
+        modeVideoIcon.isEnabled = !locked
+        flipButton.isEnabled = !locked
+        modeToggle.animate().alpha(alpha).setDuration(120).start()
+        flipButton.animate().alpha(alpha).setDuration(120).start()
+    }
+
+    private fun closeCameraOnCameraThread() {
         isOpeningCamera = false
+        tapFocusActive = false
+        tapFocusWaitingLock = false
+        tapFocusRect = null
+        flashPrecapturePending = false
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }
@@ -1053,9 +1332,9 @@ class MainActivity : AppCompatActivity() {
             val ratio = s.width.toDouble() / s.height.toDouble()
             abs(ratio - (4.0 / 3.0)) < 0.03
         }
-        val exact = fourByThree.firstOrNull { it.width == 2560 && it.height == 1920 }
+        val exact = fourByThree.firstOrNull { it.width == 1920 && it.height == 1440 }
         if (exact != null) return exact
-        return fourByThree.filter { it.width <= 2560 }.maxByOrNull { it.width * it.height }
+        return fourByThree.filter { it.width <= 1920 }.maxByOrNull { it.width * it.height }
             ?: fourByThree.maxByOrNull { it.width * it.height }
             ?: Size(1600, 1200)
     }
@@ -1111,6 +1390,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showFocusRing(x: Float, y: Float) {
         val half = (focusRing.width.takeIf { it > 0 } ?: 64) / 2f
+        focusRing.setBackgroundResource(R.drawable.bg_focus_ring)
         focusRing.translationX = x - half
         focusRing.translationY = y - half
         focusRing.animate().cancel()
@@ -1124,11 +1404,34 @@ class MainActivity : AppCompatActivity() {
             .setDuration(130)
             .setInterpolator(DecelerateInterpolator())
             .start()
-        uiHandler.postDelayed(hideFocusRingRunnable, 750L)
+        uiHandler.postDelayed(hideFocusRingRunnable, 1200L)
+    }
+
+    private fun onFocusLockResult(locked: Boolean) {
+        if (locked) {
+            focusRing.setBackgroundResource(R.drawable.bg_focus_ring_locked)
+        }
+        focusRing.animate().cancel()
+        uiHandler.removeCallbacks(hideFocusRingRunnable)
+        focusRing.alpha = 1f
+        focusRing.animate()
+            .scaleX(if (locked) 0.94f else 1f)
+            .scaleY(if (locked) 0.94f else 1f)
+            .setDuration(90)
+            .start()
+        uiHandler.postDelayed(hideFocusRingRunnable, 550L)
     }
 
     private fun showZoomBadge(ratio: Float) {
         zoomBadge.text = String.format(Locale.US, "%.1fx", ratio)
+    }
+
+    private fun updateFocusBadge(diopters: Float) {
+        focusBadge.text = when {
+            diopters < 0.15f -> "MF ∞"
+            diopters > 1.0f -> String.format(Locale.US, "%.2fm", 1f / diopters)
+            else -> String.format(Locale.US, "%.1fm", 1f / diopters)
+        }
     }
 
     private fun updateFocusUi() {
@@ -1152,7 +1455,7 @@ class MainActivity : AppCompatActivity() {
         flashToggle.setImageResource(resId)
     }
 
-    private fun updateShutterStyle(recording: Boolean = activeRecorder != null) {
+    private fun updateShutterStyle(recording: Boolean = recState == RecState.STARTING || recState == RecState.RECORDING) {
         val resId = when {
             recording -> R.drawable.shutter_video_recording
             isVideoMode -> R.drawable.shutter_video_idle
@@ -1163,12 +1466,13 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val TAG = "TinyCam"
-        private const val NAME_FMT = "yyyyMMdd_HHmmss"
         private const val PREFS_NAME = "tinycam_prefs"
         private const val KEY_LOCK_DAYLIGHT_WB = "lock_daylight_wb"
         private const val FLASH_OFF = 0
         private const val FLASH_ON = 1
         private const val FLASH_TORCH = 2
         private const val HOLD_RECORD_DELAY_MS = 280L
+        private const val SEEK_MAX = 500f
+        private const val SEEK_MAX_INT = 500
     }
 }

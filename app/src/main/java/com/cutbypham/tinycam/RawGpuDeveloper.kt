@@ -15,10 +15,8 @@ import java.nio.FloatBuffer
 
 /**
  * Offscreen OpenGL ES 3.0 RAW_SENSOR developer.
- * Uploads 16-bit Bayer RAW directly to GPU as GL_R16UI (zero Java FloatArray bloat!),
- * runs Malvar-He-Cutler 5x5 gradient-corrected demosaicing + WB + sensor CCM +
- * AgX-style soft inset + middle-grey hyperbolic DRT + sRGB encode + fused rotation,
- * and reads straight into a single ARGB_8888 Bitmap.
+ * Reuses FBO, textures, and direct readback buffer across shots, caches uniform locations,
+ * and applies digital zoom crop directly inside Pass 1 (2x zoom = 4x faster, 4x zoom = 16x faster).
  */
 class RawGpuDeveloper {
 
@@ -30,14 +28,39 @@ class RawGpuDeveloper {
     private var chromaProgram = 0
     private var initialized = false
 
+    // Cached uniform locations (Pass 1)
+    private var uRawTexLoc = -1
+    private var uRawSizeLoc = -1
+    private var uCropOriginLoc = -1
+    private var uCfaLoc = -1
+    private var uRotationLoc = -1
+    private var uBlackLevelLoc = -1
+    private var uInvRangeLoc = -1
+    private var uWbScaleLoc = -1
+    private var uCcmLoc = -1
+
+    // Cached uniform locations (Pass 2)
+    private var uChromaTexLoc = -1
+    private var uChromaSizeLoc = -1
+
+    // Reusable GPU resources & readback buffer
+    private var fbo = 0
+    private var rawTex = 0
+    private var tempTex = 0
+    private var outTex = 0
+    private var allocRawW = 0
+    private var allocRawH = 0
+    private var allocOutW = 0
+    private var allocOutH = 0
+    private var readBuf: ByteBuffer? = null
+
     private val quadVerts: FloatBuffer = ByteBuffer.allocateDirect(QUAD.size * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(QUAD).position(0) }
 
     fun develop(
-        rawBytes: ByteArray,
+        rawBuf: ByteBuffer,
         width: Int,
         height: Int,
-        rowStride: Int,
         cfa: Int,
         blackLevel: FloatArray,
         whiteLevel: Float,
@@ -52,114 +75,93 @@ class RawGpuDeveloper {
         if (!EGL14.eglMakeCurrent(eglDisplay, pbuffer, pbuffer, eglContext)) return null
 
         val rot = ((rotationDegrees % 360) + 360) % 360
-        val outW = if (rot == 90 || rot == 270) height else width
-        val outH = if (rot == 90 || rot == 270) width else height
+        val fullOutW = if (rot == 90 || rot == 270) height else width
+        val fullOutH = if (rot == 90 || rot == 270) width else height
 
-        // Pack raw rows tightly if rowStride has padding
-        val tightRowBytes = width * 2
-        val uploadBuf = ByteBuffer.allocateDirect(tightRowBytes * height).order(ByteOrder.nativeOrder())
-        if (rowStride == tightRowBytes) {
-            uploadBuf.put(rawBytes, 0, tightRowBytes * height)
+        val z = zoomRatio.coerceAtLeast(1.0f)
+        val cropW: Int
+        val cropH: Int
+        val cropLeft: Int
+        val cropTop: Int
+        if (z > 1.01f) {
+            cropW = (fullOutW / z).toInt().coerceIn(64, fullOutW)
+            cropH = (fullOutH / z).toInt().coerceIn(64, fullOutH)
+            cropLeft = (fullOutW - cropW) / 2
+            cropTop = (fullOutH - cropH) / 2
         } else {
-            for (y in 0 until height) {
-                uploadBuf.put(rawBytes, y * rowStride, tightRowBytes)
-            }
+            cropW = fullOutW
+            cropH = fullOutH
+            cropLeft = 0
+            cropTop = 0
         }
-        uploadBuf.flip()
 
-        // Create input R16UI Bayer texture + temp RGBA8 + final RGBA8
-        val texIds = IntArray(3)
-        GLES30.glGenTextures(3, texIds, 0)
-        val rawTex = texIds[0]
-        val tempTex = texIds[1]
-        val outTex = texIds[2]
+        ensureResources(width, height, cropW, cropH)
 
+        // Upload tightly packed 16-bit Bayer RAW directly from pooled direct ByteBuffer
+        rawBuf.position(0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex)
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R16UI,
-            width, height, 0,
-            GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_SHORT, uploadBuf
-        )
+        if (width == allocRawW && height == allocRawH) {
+            GLES30.glTexSubImage2D(
+                GLES30.GL_TEXTURE_2D, 0, 0, 0,
+                width, height,
+                GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_SHORT, rawBuf
+            )
+        } else {
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_R16UI,
+                width, height, 0,
+                GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_SHORT, rawBuf
+            )
+            allocRawW = width
+            allocRawH = height
+        }
 
-        // Intermediate RGBA8 texture (demosaic + DRT output)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
-            outW, outH, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
-        )
-
-        // Final RGBA8 texture (chroma-only denoised output)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, outTex)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexImage2D(
-            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
-            outW, outH, 0,
-            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
-        )
-
-        val fbos = IntArray(1)
-        GLES30.glGenFramebuffers(1, fbos, 0)
-        val fbo = fbos[0]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tempTex, 0)
-
         val fboStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
         if (fboStatus != GLES30.GL_FRAMEBUFFER_COMPLETE) {
             Log.e(TAG, "FBO incomplete: 0x${Integer.toHexString(fboStatus)}")
-            cleanupPass(fbo, texIds)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
             return null
         }
 
-        // Pass 1: Malvar-He-Cutler demosaic + WB + CCM + AgX inset + hyperbolic DRT + sRGB + fused rotate
-        GLES30.glViewport(0, 0, outW, outH)
+        // Pass 1: Malvar-He-Cutler demosaic + WB + CCM + AgX inset + hyperbolic DRT + sRGB + zoom crop + fused rotate
+        GLES30.glViewport(0, 0, cropW, cropH)
         GLES30.glUseProgram(program)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uRawTex"), 0)
-        GLES30.glUniform2i(GLES30.glGetUniformLocation(program, "uRawSize"), width, height)
-        GLES30.glUniform2i(GLES30.glGetUniformLocation(program, "uOutSize"), outW, outH)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uCfa"), cfa)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uRotation"), rot)
-        GLES30.glUniform4f(
-            GLES30.glGetUniformLocation(program, "uBlackLevel"),
-            blackLevel[0], blackLevel[1], blackLevel[2], blackLevel[3]
-        )
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uInvRange"), 1f / (whiteLevel - blackLevel[0]).coerceAtLeast(1f))
-        GLES30.glUniform3f(GLES30.glGetUniformLocation(program, "uWbScale"), rScale, gScale, bScale)
+        GLES30.glUniform1i(uRawTexLoc, 0)
+        GLES30.glUniform2i(uRawSizeLoc, width, height)
+        GLES30.glUniform2i(uCropOriginLoc, cropLeft, cropTop)
+        GLES30.glUniform1i(uCfaLoc, cfa)
+        GLES30.glUniform1i(uRotationLoc, rot)
+        GLES30.glUniform4f(uBlackLevelLoc, blackLevel[0], blackLevel[1], blackLevel[2], blackLevel[3])
+        GLES30.glUniform1f(uInvRangeLoc, 1f / (whiteLevel - blackLevel[0]).coerceAtLeast(1f))
+        GLES30.glUniform3f(uWbScaleLoc, rScale, gScale, bScale)
         val glCcm = floatArrayOf(
             ccm[0], ccm[3], ccm[6],
             ccm[1], ccm[4], ccm[7],
             ccm[2], ccm[5], ccm[8]
         )
-        GLES30.glUniformMatrix3fv(GLES30.glGetUniformLocation(program, "uCcm"), 1, false, glCcm, 0)
+        GLES30.glUniformMatrix3fv(uCcmLoc, 1, false, glCcm, 0)
 
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quadVerts)
 
-        // Tiled 4-strip Pass 1 with flushes + yields so 2-core Mali-G57 (vivo) never starves the live preview
         val strips = 4
-        val stripH = (outH + strips - 1) / strips
+        val stripH = (cropH + strips - 1) / strips
         GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
         for (i in 0 until strips) {
             val y0 = i * stripH
-            val h = minOf(stripH, outH - y0)
+            val h = minOf(stripH, cropH - y0)
             if (h <= 0) break
-            GLES30.glScissor(0, y0, outW, h)
+            GLES30.glScissor(0, y0, cropW, h)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             GLES30.glFlush()
-            runCatching { Thread.sleep(8) }
+            runCatching { Thread.sleep(4) }
         }
 
         // Pass 2: Fast 3x3 step-2 edge-aware chroma-only YCbCr denoise in 4 strips
@@ -167,45 +169,68 @@ class RawGpuDeveloper {
         GLES30.glUseProgram(chromaProgram)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
-        GLES30.glUniform1i(GLES30.glGetUniformLocation(chromaProgram, "uTex"), 0)
-        GLES30.glUniform2i(GLES30.glGetUniformLocation(chromaProgram, "uSize"), outW, outH)
+        GLES30.glUniform1i(uChromaTexLoc, 0)
+        GLES30.glUniform2i(uChromaSizeLoc, cropW, cropH)
         for (i in 0 until strips) {
             val y0 = i * stripH
-            val h = minOf(stripH, outH - y0)
+            val h = minOf(stripH, cropH - y0)
             if (h <= 0) break
-            GLES30.glScissor(0, y0, outW, h)
+            GLES30.glScissor(0, y0, cropW, h)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             GLES30.glFlush()
-            runCatching { Thread.sleep(8) }
+            runCatching { Thread.sleep(4) }
         }
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
         GLES30.glDisableVertexAttribArray(0)
 
-        // Read back directly into Bitmap (native direct buffer avoids duplicate IntArray!)
-        val readBuf = ByteBuffer.allocateDirect(outW * outH * 4).order(ByteOrder.nativeOrder())
+        // Reuse direct readback buffer
+        val neededBytes = cropW * cropH * 4
+        val dstBuf = readBuf?.takeIf { it.capacity() >= neededBytes }
+            ?: ByteBuffer.allocateDirect(neededBytes).order(ByteOrder.nativeOrder()).also { readBuf = it }
+        dstBuf.clear()
+        dstBuf.limit(neededBytes)
+
         GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
-        GLES30.glReadPixels(0, 0, outW, outH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readBuf)
-        readBuf.rewind()
+        GLES30.glReadPixels(0, 0, cropW, cropH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, dstBuf)
+        dstBuf.rewind()
 
-        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        bmp.copyPixelsFromBuffer(readBuf)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
-        cleanupPass(fbo, texIds)
-        val z = zoomRatio.coerceAtLeast(1.0f)
-        if (z > 1.01f) {
-            val cropW = (outW / z).toInt().coerceIn(64, outW)
-            val cropH = (outH / z).toInt().coerceIn(64, outH)
-            val left = (outW - cropW) / 2
-            val top = (outH - cropH) / 2
-            val cropped = Bitmap.createBitmap(bmp, left, top, cropW, cropH)
-            if (cropped !== bmp) bmp.recycle()
-            return cropped
-        }
+        val bmp = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888)
+        bmp.copyPixelsFromBuffer(dstBuf)
         return bmp
+    }
+
+    /** Frees large intermediate textures & readback buffer while keeping EGL context/shaders warm. */
+    fun trimMemory() {
+        if (!initialized) return
+        if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(eglDisplay, pbuffer, pbuffer, eglContext)
+        }
+        runCatching {
+            if (fbo != 0) {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                GLES30.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+                fbo = 0
+            }
+            if (rawTex != 0 || tempTex != 0 || outTex != 0) {
+                val ids = intArrayOf(rawTex, tempTex, outTex)
+                GLES30.glDeleteTextures(ids.size, ids, 0)
+                rawTex = 0
+                tempTex = 0
+                outTex = 0
+            }
+        }
+        allocRawW = 0
+        allocRawH = 0
+        allocOutW = 0
+        allocOutH = 0
+        readBuf = null
     }
 
     fun release() {
         if (!initialized) return
+        trimMemory()
         initialized = false
         runCatching {
             if (program != 0) GLES30.glDeleteProgram(program)
@@ -224,10 +249,56 @@ class RawGpuDeveloper {
         chromaProgram = 0
     }
 
-    private fun cleanupPass(fbo: Int, texIds: IntArray) {
-        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        GLES30.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
-        GLES30.glDeleteTextures(texIds.size, texIds, 0)
+    private fun ensureResources(rawW: Int, rawH: Int, outW: Int, outH: Int) {
+        if (fbo == 0) {
+            val fbos = IntArray(1)
+            GLES30.glGenFramebuffers(1, fbos, 0)
+            fbo = fbos[0]
+        }
+        if (rawTex == 0 || tempTex == 0 || outTex == 0) {
+            val texIds = IntArray(3)
+            GLES30.glGenTextures(3, texIds, 0)
+            rawTex = texIds[0]
+            tempTex = texIds[1]
+            outTex = texIds[2]
+
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, outTex)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+
+            allocRawW = 0
+            allocRawH = 0
+            allocOutW = 0
+            allocOutH = 0
+        }
+        if (outW != allocOutW || outH != allocOutH) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+                outW, outH, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+            )
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, outTex)
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+                outW, outH, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+            )
+            allocOutW = outW
+            allocOutH = outH
+        }
     }
 
     private fun ensureInit(): Boolean {
@@ -247,11 +318,36 @@ class RawGpuDeveloper {
             val num = IntArray(1)
             check(EGL14.eglChooseConfig(eglDisplay, cfgAttribs, 0, cfgs, 0, 1, num, 0))
             eglConfig = cfgs[0] ?: error("No ES3 pbuffer config")
-            eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
-            pbuffer = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
+            eglContext = EGL14.eglCreateContext(
+                eglDisplay,
+                eglConfig,
+                EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE),
+                0
+            )
+            pbuffer = EGL14.eglCreatePbufferSurface(
+                eglDisplay,
+                eglConfig,
+                intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE),
+                0
+            )
             EGL14.eglMakeCurrent(eglDisplay, pbuffer, pbuffer, eglContext)
             program = linkProgram(VS, FS)
             chromaProgram = linkProgram(VS, FS_CHROMA_DENOISE)
+
+            uRawTexLoc = GLES30.glGetUniformLocation(program, "uRawTex")
+            uRawSizeLoc = GLES30.glGetUniformLocation(program, "uRawSize")
+            uCropOriginLoc = GLES30.glGetUniformLocation(program, "uCropOrigin")
+            uCfaLoc = GLES30.glGetUniformLocation(program, "uCfa")
+            uRotationLoc = GLES30.glGetUniformLocation(program, "uRotation")
+            uBlackLevelLoc = GLES30.glGetUniformLocation(program, "uBlackLevel")
+            uInvRangeLoc = GLES30.glGetUniformLocation(program, "uInvRange")
+            uWbScaleLoc = GLES30.glGetUniformLocation(program, "uWbScale")
+            uCcmLoc = GLES30.glGetUniformLocation(program, "uCcm")
+
+            uChromaTexLoc = GLES30.glGetUniformLocation(chromaProgram, "uTex")
+            uChromaSizeLoc = GLES30.glGetUniformLocation(chromaProgram, "uSize")
+
             initialized = true
             true
         } catch (t: Throwable) {
@@ -304,7 +400,7 @@ precision highp usampler2D;
 
 uniform usampler2D uRawTex;
 uniform ivec2 uRawSize;
-uniform ivec2 uOutSize;
+uniform ivec2 uCropOrigin;
 uniform int uCfa;
 uniform int uRotation;
 uniform vec4 uBlackLevel;
@@ -338,7 +434,7 @@ vec3 linToSrgb(vec3 c) {
 }
 
 void main() {
-    ivec2 op = ivec2(gl_FragCoord.xy);
+    ivec2 op = ivec2(gl_FragCoord.xy) + uCropOrigin;
     ivec2 p;
     if (uRotation == 90) {
         p = ivec2(op.y, uRawSize.y - 1 - op.x);
@@ -373,12 +469,10 @@ void main() {
 
     vec3 rgb;
     if (kind == 0 || kind == 2) {
-        // R or B site
         float g = (4.0 * c + 2.0 * (n1 + s1 + w1 + e1) - (n2 + s2 + w2 + e2)) * 0.125;
         float opp = (6.0 * c + 2.0 * (nw + ne + sw + se) - 1.5 * (n2 + s2 + w2 + e2)) * 0.125;
         rgb = (kind == 0) ? vec3(c, g, opp) : vec3(opp, g, c);
     } else {
-        // G site
         int rowColor = cfaKind(x + 1, y);
         float h = (5.0 * c + 4.0 * (w1 + e1) - (w2 + e2 + nw + ne + sw + se) + 0.5 * (n2 + s2)) * 0.125;
         float v = (5.0 * c + 4.0 * (n1 + s1) - (n2 + s2 + nw + ne + sw + se) + 0.5 * (w2 + e2)) * 0.125;
@@ -394,7 +488,7 @@ void main() {
 
     // Middle-grey hyperbolic DRT (contrast = 1.28, mid_grey = 0.18)
     const float contrast = 1.28;
-    const float k = 0.506753; // 0.18^1.28 * (0.82 / 0.18)
+    const float k = 0.506753;
     vec3 xp = pow(rgb, vec3(contrast));
     vec3 disp = xp / (xp + vec3(k));
 
@@ -436,7 +530,7 @@ void main() {
     float wSum = 1.0;
     vec2 ccSum = cYcc.yz;
 
-    // 3x3 sparse bilateral tap (step 2 covers a 5x5 area with only 8 neighbor fetches — 3x faster on Mali!)
+    // 3x3 sparse bilateral tap (step 2 covers a 5x5 area with only 8 neighbor fetches)
     for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;

@@ -45,6 +45,9 @@ class HevcUnprocessedRecorder(
 
     private var videoTrackIndex = -1
     private var audioTrackIndex = -1
+    private var firstAudioPtsUs = -1L
+    private var lastVideoPtsUs = -1L
+    private var lastAudioPtsUs = -1L
     @Volatile
     private var muxerStarted = false
     private val muxerLock = Any()
@@ -63,8 +66,13 @@ class HevcUnprocessedRecorder(
         private set
 
     fun start(onError: (Throwable) -> Unit): Surface {
-        val name = "TC_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())}.mp4"
+        val name = "TC_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(System.currentTimeMillis())}.mp4"
         outputDisplayName = name
+        firstAudioPtsUs = -1L
+        lastVideoPtsUs = -1L
+        lastAudioPtsUs = -1L
+        videoTrackIndex = -1
+        audioTrackIndex = -1
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
@@ -236,10 +244,12 @@ class HevcUnprocessedRecorder(
     private fun drainVideo(codec: MediaCodec, onError: (Throwable) -> Unit) {
         val info = MediaCodec.BufferInfo()
         var firstPtsUs = -1L
+        var emptyDrainsAfterStop = 0
         try {
             while (true) {
                 val idx = codec.dequeueOutputBuffer(info, 10_000)
                 if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    emptyDrainsAfterStop = 0
                     synchronized(muxerLock) {
                         if (videoTrackIndex < 0) {
                             videoTrackIndex = muxer?.addTrack(codec.outputFormat) ?: -1
@@ -247,12 +257,16 @@ class HevcUnprocessedRecorder(
                         }
                     }
                 } else if (idx >= 0) {
+                    emptyDrainsAfterStop = 0
                     val buf = codec.getOutputBuffer(idx)
                     if (buf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                         synchronized(muxerLock) {
                             if (muxerStarted) {
                                 if (firstPtsUs < 0) firstPtsUs = info.presentationTimeUs
-                                info.presentationTimeUs = (info.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
+                                var pts = (info.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
+                                if (pts <= lastVideoPtsUs) pts = lastVideoPtsUs + 1L
+                                lastVideoPtsUs = pts
+                                info.presentationTimeUs = pts
                                 buf.position(info.offset)
                                 buf.limit(info.offset + info.size)
                                 muxer?.writeSampleData(videoTrackIndex, buf, info)
@@ -262,8 +276,8 @@ class HevcUnprocessedRecorder(
                     codec.releaseOutputBuffer(idx, false)
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                 } else if (!running.get()) {
-                    // Drain briefly after stop
-                    continue
+                    emptyDrainsAfterStop++
+                    if (emptyDrainsAfterStop >= 25) break
                 }
             }
         } catch (t: Throwable) {
@@ -386,6 +400,11 @@ class HevcUnprocessedRecorder(
         if (buf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
             synchronized(muxerLock) {
                 if (muxerStarted) {
+                    if (firstAudioPtsUs < 0) firstAudioPtsUs = info.presentationTimeUs
+                    var pts = (info.presentationTimeUs - firstAudioPtsUs).coerceAtLeast(0L)
+                    if (pts <= lastAudioPtsUs) pts = lastAudioPtsUs + 1L
+                    lastAudioPtsUs = pts
+                    info.presentationTimeUs = pts
                     buf.position(info.offset)
                     buf.limit(info.offset + info.size)
                     muxer?.writeSampleData(audioTrackIndex, buf, info)

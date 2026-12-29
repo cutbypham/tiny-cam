@@ -1,5 +1,6 @@
 package com.cutbypham.tinycam
 
+import android.content.Context
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLConfig
@@ -16,42 +17,44 @@ import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Lightweight standalone OpenGL ES 3.0 processor for Camera2.
- * Receives camera frames via an OES SurfaceTexture at full requested resolution (e.g. 2560x1920),
- * applies the 33^3 tetrahedral Natural .cube LUT in one GPU pass, and draws simultaneously
- * to the preview SurfaceView and (when recording) the H.265 encoder Surface.
+ * Loads the 33^3 .cube LUT asynchronously on the GL thread, renders preview with
+ * hardware trilinear LUT + derivative focus peaking, and renders video recording
+ * with exact tetrahedral LUT via texelFetch (no peaking).
  */
 class LutSurfaceProcessor(
-    private val lut: CubeLut?
+    context: Context,
+    private val lutAssetPath: String
 ) {
+    private val appContext = context.applicationContext
     private val glThread = HandlerThread("TinyCam-GL", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val glHandler = Handler(glThread.looper)
 
     private val released = AtomicBoolean(false)
     @Volatile
-    var lutEnabled: Boolean = lut != null
+    var lutEnabled: Boolean = false
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
     private var dummySurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var currentEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
-    private var program = 0
+    private var previewProgram = 0
+    private var recordProgram = 0
+    private var activeProgram = 0
+    private var pTexMatrixLoc = -1
+    private var rTexMatrixLoc = -1
+
     private var cameraTexId = 0
     private var lutTexId = 0
-    private var uTexMatrixLoc = -1
-    private var uCameraTexLoc = -1
-    private var uLutTexLoc = -1
-    private var uLutSizeLoc = -1
-    private var uLutEnabledLoc = -1
-    private var uPeakingEnabledLoc = -1
-    private var uTexelSizeLoc = -1
+    private var quadVao = 0
+    private var quadVbo = 0
 
     private val rawTexMatrix = FloatArray(16)
     private var inputSurfaceTexture: SurfaceTexture? = null
@@ -65,21 +68,9 @@ class LutSurfaceProcessor(
     private var recordingWidth = 0
     private var recordingHeight = 0
 
-    private val quadVertices: FloatBuffer = ByteBuffer
-        .allocateDirect(QUAD_COORDS.size * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply { put(QUAD_COORDS).position(0) }
-
-    private val quadTexCoords: FloatBuffer = ByteBuffer
-        .allocateDirect(QUAD_TEX_COORDS.size * 4)
-        .order(ByteOrder.nativeOrder())
-        .asFloatBuffer()
-        .apply { put(QUAD_TEX_COORDS).position(0) }
-
     init {
-        // Non-blocking: glHandler is a single FIFO thread, so setPreviewSurface() and
-        // createCameraInputSurface() automatically execute strictly after initGl().
+        // Non-blocking: glHandler is a single FIFO thread, so subsequent calls
+        // execute strictly after initGl().
         glHandler.post { initGl() }
     }
 
@@ -107,27 +98,32 @@ class LutSurfaceProcessor(
     }
 
     fun setPreviewSurface(surface: Surface?, width: Int, height: Int) {
+        if (surface != null) {
+            // Non-blocking on surfaceCreated/surfaceChanged so cold start never stalls UI.
+            glHandler.post {
+                if (released.get()) return@post
+                destroyPreviewSurfaceLocked()
+                if (surface.isValid && width > 0 && height > 0) {
+                    previewEglSurface = createWindowSurface(surface)
+                    previewWidth = width
+                    previewHeight = height
+                }
+            }
+            return
+        }
+
+        // Only block when destroying the SurfaceView's surface so EGL releases it before Android does.
         val latch = CountDownLatch(1)
         glHandler.post {
-            if (previewEglSurface !== EGL14.EGL_NO_SURFACE && eglDisplay !== EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
-                previewEglSurface = EGL14.EGL_NO_SURFACE
-            }
-            if (surface != null && surface.isValid && width > 0 && height > 0) {
-                previewEglSurface = createWindowSurface(surface)
-                previewWidth = width
-                previewHeight = height
-            } else {
-                previewWidth = 0
-                previewHeight = 0
-            }
+            destroyPreviewSurfaceLocked()
             latch.countDown()
         }
-        runCatching { latch.await(1, TimeUnit.SECONDS) }
+        runCatching { latch.await(500, TimeUnit.MILLISECONDS) }
     }
 
     fun attachRecordingSurface(surface: Surface, width: Int, height: Int) {
         glHandler.post {
+            if (released.get()) return@post
             detachRecordingSurfaceLocked()
             val eglSurf = createWindowSurface(surface)
             if (eglSurf !== EGL14.EGL_NO_SURFACE) {
@@ -147,8 +143,25 @@ class LutSurfaceProcessor(
         runCatching { latch.await(1, TimeUnit.SECONDS) }
     }
 
+    private fun destroyPreviewSurfaceLocked() {
+        if (previewEglSurface !== EGL14.EGL_NO_SURFACE && eglDisplay !== EGL14.EGL_NO_DISPLAY) {
+            if (currentEglSurface === previewEglSurface) {
+                EGL14.eglMakeCurrent(eglDisplay, dummySurface, dummySurface, eglContext)
+                currentEglSurface = dummySurface
+            }
+            EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
+        }
+        previewEglSurface = EGL14.EGL_NO_SURFACE
+        previewWidth = 0
+        previewHeight = 0
+    }
+
     private fun detachRecordingSurfaceLocked() {
         if (recordingEglSurface !== EGL14.EGL_NO_SURFACE && eglDisplay !== EGL14.EGL_NO_DISPLAY) {
+            if (currentEglSurface === recordingEglSurface) {
+                EGL14.eglMakeCurrent(eglDisplay, dummySurface, dummySurface, eglContext)
+                currentEglSurface = dummySurface
+            }
             EGL14.eglDestroySurface(eglDisplay, recordingEglSurface)
         }
         recordingEglSurface = EGL14.EGL_NO_SURFACE
@@ -160,17 +173,17 @@ class LutSurfaceProcessor(
         if (!released.compareAndSet(false, true)) return
         glHandler.post {
             detachRecordingSurfaceLocked()
-            if (previewEglSurface !== EGL14.EGL_NO_SURFACE && eglDisplay !== EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
-                previewEglSurface = EGL14.EGL_NO_SURFACE
-            }
+            destroyPreviewSurfaceLocked()
             inputSurfaceTexture?.setOnFrameAvailableListener(null)
             inputSurface?.release()
             inputSurfaceTexture?.release()
             inputSurface = null
             inputSurfaceTexture = null
 
-            if (program != 0) GLES30.glDeleteProgram(program)
+            if (previewProgram != 0) GLES30.glDeleteProgram(previewProgram)
+            if (recordProgram != 0) GLES30.glDeleteProgram(recordProgram)
+            if (quadVao != 0) GLES30.glDeleteVertexArrays(1, intArrayOf(quadVao), 0)
+            if (quadVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(quadVbo), 0)
             if (cameraTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(cameraTexId), 0)
             if (lutTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(lutTexId), 0)
 
@@ -181,6 +194,7 @@ class LutSurfaceProcessor(
                     EGL14.EGL_NO_SURFACE,
                     EGL14.EGL_NO_CONTEXT
                 )
+                currentEglSurface = EGL14.EGL_NO_SURFACE
                 if (dummySurface !== EGL14.EGL_NO_SURFACE) {
                     EGL14.eglDestroySurface(eglDisplay, dummySurface)
                 }
@@ -194,6 +208,13 @@ class LutSurfaceProcessor(
     }
 
     private fun initGl() {
+        val loadedLut = runCatching {
+            CubeLut.fromAsset(appContext, lutAssetPath)
+        }.onFailure {
+            Log.e(TAG, "Failed to load LUT asset", it)
+        }.getOrNull()
+        lutEnabled = loadedLut != null
+
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         val version = IntArray(2)
         check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) { "EGL init failed" }
@@ -217,19 +238,38 @@ class LutSurfaceProcessor(
         val pbufferAttribs = intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE)
         dummySurface = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, pbufferAttribs, 0)
         EGL14.eglMakeCurrent(eglDisplay, dummySurface, dummySurface, eglContext)
+        currentEglSurface = dummySurface
 
-        program = linkProgram(LutShaders.VERTEX_SHADER, LutShaders.FRAGMENT_SHADER)
-        uTexMatrixLoc = GLES30.glGetUniformLocation(program, "uTexMatrix")
-        uCameraTexLoc = GLES30.glGetUniformLocation(program, "uCameraTex")
-        uLutTexLoc = GLES30.glGetUniformLocation(program, "uLutTex")
-        uLutSizeLoc = GLES30.glGetUniformLocation(program, "uLutSize")
-        uLutEnabledLoc = GLES30.glGetUniformLocation(program, "uLutEnabled")
-        uPeakingEnabledLoc = GLES30.glGetUniformLocation(program, "uPeakingEnabled")
-        uTexelSizeLoc = GLES30.glGetUniformLocation(program, "uTexelSize")
+        // Compile preview & record programs
+        previewProgram = linkProgram(LutShaders.VERTEX_SHADER, LutShaders.FRAGMENT_SHADER_PREVIEW)
+        recordProgram = linkProgram(LutShaders.VERTEX_SHADER, LutShaders.FRAGMENT_SHADER_RECORD)
+        pTexMatrixLoc = GLES30.glGetUniformLocation(previewProgram, "uTexMatrix")
+        rTexMatrixLoc = GLES30.glGetUniformLocation(recordProgram, "uTexMatrix")
 
+        val lutSize = (loadedLut?.size ?: 2).toFloat()
+        val lutScale = (lutSize - 1f) / lutSize
+        val lutOffset = 0.5f / lutSize
+        val lutEnabledF = if (lutEnabled) 1f else 0f
+
+        GLES30.glUseProgram(previewProgram)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(previewProgram, "uCameraTex"), 0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(previewProgram, "uLutTex"), 1)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(previewProgram, "uLutScale"), lutScale)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(previewProgram, "uLutOffset"), lutOffset)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(previewProgram, "uLutEnabled"), lutEnabledF)
+
+        GLES30.glUseProgram(recordProgram)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(recordProgram, "uCameraTex"), 0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(recordProgram, "uLutTex"), 1)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(recordProgram, "uLutSize"), lutSize)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(recordProgram, "uLutEnabled"), lutEnabledF)
+        activeProgram = recordProgram
+
+        // Create textures
         val texIds = IntArray(2)
         GLES30.glGenTextures(2, texIds, 0)
         cameraTexId = texIds[0]
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
@@ -237,27 +277,29 @@ class LutSurfaceProcessor(
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
         lutTexId = texIds[1]
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        // Hardware trilinear for preview; record shader uses texelFetch (filter-independent)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
 
-        if (lut != null) {
+        if (loadedLut != null) {
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-            lut.rgba8Buffer.position(0)
+            loadedLut.rgba8Buffer.position(0)
             GLES30.glTexImage3D(
                 GLES30.GL_TEXTURE_3D,
                 0,
                 GLES30.GL_RGBA8,
-                lut.size,
-                lut.size,
-                lut.size,
+                loadedLut.size,
+                loadedLut.size,
+                loadedLut.size,
                 0,
                 GLES30.GL_RGBA,
                 GLES30.GL_UNSIGNED_BYTE,
-                lut.rgba8Buffer
+                loadedLut.rgba8Buffer
             )
         } else {
             val id = ByteBuffer.allocateDirect(8 * 4).apply {
@@ -268,20 +310,40 @@ class LutSurfaceProcessor(
             }
             GLES30.glTexImage3D(GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGBA8, 2, 2, 2, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, id)
         }
+
+        // Setup interleaved VAO + VBO once
+        val quadBuf = ByteBuffer.allocateDirect(QUAD_INTERLEAVED.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply { put(QUAD_INTERLEAVED).position(0) }
+
+        val vaos = IntArray(1)
+        val vbos = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaos, 0)
+        GLES30.glGenBuffers(1, vbos, 0)
+        quadVao = vaos[0]
+        quadVbo = vbos[0]
+        GLES30.glBindVertexArray(quadVao)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVbo)
+        GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, QUAD_INTERLEAVED.size * 4, quadBuf, GLES30.GL_STATIC_DRAW)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 16, 0)
+        GLES30.glEnableVertexAttribArray(1)
+        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 16, 8)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
     }
 
     private fun renderFrame() {
         if (released.get()) return
         val st = inputSurfaceTexture ?: return
+        // Ensure texture unit 0 is active so updateTexImage() never clobbers unit 1 (3D LUT)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         st.updateTexImage()
         st.getTransformMatrix(rawTexMatrix)
         val ts = st.timestamp
 
-        val activeLut = lut != null && lutEnabled
-        val lutSize = (lut?.size ?: 2).toFloat()
-
-        drawTo(previewEglSurface, previewWidth, previewHeight, ts, activeLut, lutSize, peaking = true)
-        drawTo(recordingEglSurface, recordingWidth, recordingHeight, ts, activeLut, lutSize, peaking = false)
+        drawTo(previewEglSurface, previewWidth, previewHeight, ts, previewProgram, pTexMatrixLoc)
+        drawTo(recordingEglSurface, recordingWidth, recordingHeight, ts, recordProgram, rTexMatrixLoc)
     }
 
     private fun drawTo(
@@ -289,38 +351,24 @@ class LutSurfaceProcessor(
         w: Int,
         h: Int,
         timestampNs: Long,
-        activeLut: Boolean,
-        lutSize: Float,
-        peaking: Boolean
+        prog: Int,
+        texMatrixLoc: Int
     ) {
         if (eglSurf === EGL14.EGL_NO_SURFACE || w <= 0 || h <= 0) return
-        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurf, eglSurf, eglContext)) {
-            Log.w(TAG, "eglMakeCurrent failed")
-            return
+        if (currentEglSurface !== eglSurf) {
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurf, eglSurf, eglContext)) {
+                Log.w(TAG, "eglMakeCurrent failed")
+                return
+            }
+            currentEglSurface = eglSurf
         }
         GLES30.glViewport(0, 0, w, h)
-        GLES30.glUseProgram(program)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
-        GLES30.glUniform1i(uCameraTexLoc, 0)
-
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
-        GLES30.glUniform1i(uLutTexLoc, 1)
-
-        GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, rawTexMatrix, 0)
-        GLES30.glUniform1f(uLutSizeLoc, lutSize)
-        GLES30.glUniform1f(uLutEnabledLoc, if (activeLut) 1f else 0f)
-        GLES30.glUniform1f(uPeakingEnabledLoc, if (peaking) 1f else 0f)
-        GLES30.glUniform2f(uTexelSizeLoc, 1f / w.coerceAtLeast(1), 1f / h.coerceAtLeast(1))
-
-        GLES30.glEnableVertexAttribArray(0)
-        GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quadVertices)
-        GLES30.glEnableVertexAttribArray(1)
-        GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 0, quadTexCoords)
+        if (activeProgram != prog) {
+            GLES30.glUseProgram(prog)
+            activeProgram = prog
+        }
+        GLES30.glUniformMatrix4fv(texMatrixLoc, 1, false, rawTexMatrix, 0)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
-        GLES30.glDisableVertexAttribArray(0)
-        GLES30.glDisableVertexAttribArray(1)
 
         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurf, timestampNs)
         EGL14.eglSwapBuffers(eglDisplay, eglSurf)
@@ -366,17 +414,12 @@ class LutSurfaceProcessor(
 
     companion object {
         private const val TAG = "LutSurfaceProcessor"
-        private val QUAD_COORDS = floatArrayOf(
-            -1f, -1f,
-             1f, -1f,
-            -1f,  1f,
-             1f,  1f
-        )
-        private val QUAD_TEX_COORDS = floatArrayOf(
-            0f, 0f,
-            1f, 0f,
-            0f, 1f,
-            1f, 1f
+        // Interleaved (x, y, u, v) triangle strip
+        private val QUAD_INTERLEAVED = floatArrayOf(
+            -1f, -1f, 0f, 0f,
+             1f, -1f, 1f, 0f,
+            -1f,  1f, 0f, 1f,
+             1f,  1f, 1f, 1f
         )
     }
 }

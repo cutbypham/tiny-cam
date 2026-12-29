@@ -1,23 +1,25 @@
 package com.cutbypham.tinycam
 
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.os.SystemClock
 import android.view.PixelCopy
 import android.view.SurfaceView
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
-import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 
 /**
- * Zero-overhead, always-on QR scanner for Photo mode.
- * Uses PixelCopy on the live SurfaceView at 480x640 every ~750ms on a background thread —
- * never touches the Camera2 session, RAW quality, or startup time.
+ * Zero-GC, low-stall QR scanner for Photo mode.
+ * Uses reusable 480x640 buffers and alternates full-frame vs center 50% crop PixelCopy
+ * so long-range QR codes stay crisp while cutting GPU-to-CPU bandwidth by 4x.
  */
 class QrScannerHelper(
     private val surfaceView: SurfaceView,
@@ -28,11 +30,18 @@ class QrScannerHelper(
     private var bgHandler: Handler? = null
     private var copyBitmap: Bitmap? = null
     private var pixels: IntArray? = null
+    private var lumaBytes: ByteArray? = null
     private var running = false
+    private var tickIndex = 0
     private var missCount = 0
     private var lastText: String? = null
+    @Volatile
+    private var pausedUntilMs = 0L
 
-    private val reader = MultiFormatReader().apply {
+    private val fastReader = MultiFormatReader().apply {
+        setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+    }
+    private val harderReader = MultiFormatReader().apply {
         setHints(
             mapOf(
                 DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
@@ -45,22 +54,48 @@ class QrScannerHelper(
         override fun run() {
             if (!running) return
             val h = bgHandler ?: return
-            if (shouldScan() && surfaceView.holder.surface.isValid && surfaceView.width > 0 && surfaceView.height > 0) {
+            val now = SystemClock.uptimeMillis()
+            val interval = if (lastText != null) SCAN_INTERVAL_LOCKED_MS else SCAN_INTERVAL_MS
+            val vw = surfaceView.width
+            val vh = surfaceView.height
+            if (now >= pausedUntilMs && shouldScan() && surfaceView.holder.surface.isValid && vw > 4 && vh > 4) {
                 val bmp = copyBitmap ?: Bitmap.createBitmap(SCAN_W, SCAN_H, Bitmap.Config.ARGB_8888).also {
                     copyBitmap = it
                     pixels = IntArray(SCAN_W * SCAN_H)
+                    lumaBytes = ByteArray(SCAN_W * SCAN_H)
+                }
+                val isCenterCrop = (tickIndex and 1) == 1
+                tickIndex++
+                val srcRect = if (isCenterCrop) {
+                    val left = (vw / 4).coerceIn(0, vw - 2)
+                    val top = (vh / 4).coerceIn(0, vh - 2)
+                    val right = (vw * 3 / 4).coerceIn(left + 1, vw)
+                    val bottom = (vh * 3 / 4).coerceIn(top + 1, vh)
+                    Rect(left, top, right, bottom)
+                } else {
+                    Rect(0, 0, vw, vh)
                 }
                 runCatching {
-                    PixelCopy.request(surfaceView, bmp, { status ->
+                    PixelCopy.request(surfaceView, srcRect, bmp, { status ->
                         if (running && status == PixelCopy.SUCCESS) {
-                            decodeFrame(bmp)
+                            decodeFrame(bmp, isCenterCrop)
                         }
-                        if (running) h.postDelayed(this, SCAN_INTERVAL_MS)
+                        if (running) {
+                            val nextDelay = if (lastText != null) SCAN_INTERVAL_LOCKED_MS else SCAN_INTERVAL_MS
+                            h.postDelayed(this, nextDelay)
+                        }
                     }, h)
                     return
                 }
             }
-            h.postDelayed(this, SCAN_INTERVAL_MS)
+            h.postDelayed(this, interval)
+        }
+    }
+
+    fun pauseFor(durationMs: Long) {
+        val target = SystemClock.uptimeMillis() + durationMs
+        if (target > pausedUntilMs) {
+            pausedUntilMs = target
         }
     }
 
@@ -68,11 +103,11 @@ class QrScannerHelper(
         if (running) return
         running = true
         missCount = 0
+        tickIndex = 0
         val ht = HandlerThread("TinyCam-QR", Process.THREAD_PRIORITY_BACKGROUND).apply { start() }
         val h = Handler(ht.looper)
         thread = ht
         bgHandler = h
-        // Short initial delay so cold-start stays instant, then scan aggressively
         h.postDelayed(tickRunnable, 450L)
     }
 
@@ -91,10 +126,11 @@ class QrScannerHelper(
         copyBitmap?.recycle()
         copyBitmap = null
         pixels = null
+        lumaBytes = null
     }
 
-    private fun tryDecode(source: RGBLuminanceSource, fast: Boolean): String? {
-        val binarizer = if (fast) GlobalHistogramBinarizer(source) else HybridBinarizer(source)
+    private fun tryDecode(reader: MultiFormatReader, source: PlanarYUVLuminanceSource, useHybrid: Boolean): String? {
+        val binarizer = if (useHybrid) HybridBinarizer(source) else GlobalHistogramBinarizer(source)
         return try {
             reader.decodeWithState(BinaryBitmap(binarizer))
                 ?.text?.trim()?.takeIf { it.isNotEmpty() }
@@ -105,18 +141,23 @@ class QrScannerHelper(
         }
     }
 
-    private fun decodeFrame(bmp: Bitmap) {
-        val buf = pixels ?: return
-        bmp.getPixels(buf, 0, SCAN_W, 0, 0, SCAN_W, SCAN_H)
-        val fullSource = RGBLuminanceSource(SCAN_W, SCAN_H, buf)
-        // Pass 1: fast GlobalHistogramBinarizer on full 960x1280 (~3x faster than HybridBinarizer).
-        // Pass 2: HybridBinarizer on center 50% crop for distant/angled/shadowed QR codes.
-        var decoded = tryDecode(fullSource, fast = true)
-        if (decoded == null) {
-            decoded = tryDecode(
-                fullSource.crop(SCAN_W / 4, SCAN_H / 4, SCAN_W / 2, SCAN_H / 2) as RGBLuminanceSource,
-                fast = false
-            )
+    private fun decodeFrame(bmp: Bitmap, isCenterCrop: Boolean) {
+        val argb = pixels ?: return
+        val yBuf = lumaBytes ?: return
+        bmp.getPixels(argb, 0, SCAN_W, 0, 0, SCAN_W, SCAN_H)
+        val count = SCAN_W * SCAN_H
+        for (i in 0 until count) {
+            val c = argb[i]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            yBuf[i] = ((r + (g shl 1) + b) ushr 2).toByte()
+        }
+        val source = PlanarYUVLuminanceSource(yBuf, SCAN_W, SCAN_H, 0, 0, SCAN_W, SCAN_H, false)
+
+        var decoded = tryDecode(fastReader, source, useHybrid = false)
+        if (decoded == null && isCenterCrop) {
+            decoded = tryDecode(harderReader, source, useHybrid = true)
         }
 
         if (decoded != null) {
@@ -135,8 +176,9 @@ class QrScannerHelper(
     }
 
     companion object {
-        private const val SCAN_W = 960
-        private const val SCAN_H = 1280
-        private const val SCAN_INTERVAL_MS = 220L
+        private const val SCAN_W = 480
+        private const val SCAN_H = 640
+        private const val SCAN_INTERVAL_MS = 380L
+        private const val SCAN_INTERVAL_LOCKED_MS = 650L
     }
 }
