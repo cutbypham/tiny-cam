@@ -4,20 +4,35 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <SurfaceView
-        android:id="@+id/previewSurface"
+    <FrameLayout
+        android:id="@+id/viewfinderFrame"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_gravity="center" />
+        android:layout_gravity="center">
 
-    <View
-        android:id="@+id/shutterFlash"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:alpha="0"
-        android:background="#000000"
-        android:clickable="false"
-        android:focusable="false" />
+        <SurfaceView
+            android:id="@+id/previewSurface"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <View
+            android:id="@+id/shutterFlash"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:alpha="0"
+            android:background="#000000"
+            android:clickable="false"
+            android:focusable="false" />
+
+        <View
+            android:id="@+id/recBorder"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:alpha="0"
+            android:background="@drawable/bg_rec_border"
+            android:clickable="false"
+            android:focusable="false" />
+    </FrameLayout>
 
     <LinearLayout
         android:layout_width="wrap_content"

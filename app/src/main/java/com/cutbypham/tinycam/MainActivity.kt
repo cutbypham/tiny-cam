@@ -53,8 +53,10 @@ import kotlin.math.abs
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var viewfinderFrame: View
     private lateinit var previewSurface: SurfaceView
     private lateinit var shutterFlash: View
+    private lateinit var recBorder: View
     private lateinit var flashToggle: TextView
     private lateinit var wbToggle: TextView
     private lateinit var modeToggle: View
@@ -128,8 +130,10 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        viewfinderFrame = findViewById(R.id.viewfinderFrame)
         previewSurface = findViewById(R.id.previewSurface)
         shutterFlash = findViewById(R.id.shutterFlash)
+        recBorder = findViewById(R.id.recBorder)
         flashToggle = findViewById(R.id.flashToggle)
         wbToggle = findViewById(R.id.wbToggle)
 
@@ -148,13 +152,13 @@ class MainActivity : AppCompatActivity() {
         statusText = findViewById(R.id.statusText)
 
         // Exact 3:4 portrait open-gate viewfinder frame
-        previewSurface.post {
-            val w = (previewSurface.parent as View).width
+        viewfinderFrame.post {
+            val w = (viewfinderFrame.parent as View).width
             if (w > 0) {
-                val lp = previewSurface.layoutParams
+                val lp = viewfinderFrame.layoutParams
                 lp.width = w
                 lp.height = (w * 4) / 3
-                previewSurface.layoutParams = lp
+                viewfinderFrame.layoutParams = lp
             }
         }
 
@@ -569,12 +573,23 @@ class MainActivity : AppCompatActivity() {
             .setInterpolator(DecelerateInterpolator())
             .start()
 
-        // Crisp dark mechanical shutter blink
+        // Crisp dark mechanical shutter blink inside the 3:4 viewfinder
         shutterFlash.animate().cancel()
         shutterFlash.alpha = 0.65f
         shutterFlash.animate()
             .alpha(0f)
-            .setDuration(90)
+            .setDuration(85)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        // Subtle viewfinder snap-in settle so each shot feels instant
+        viewfinderFrame.animate().cancel()
+        viewfinderFrame.scaleX = 0.985f
+        viewfinderFrame.scaleY = 0.985f
+        viewfinderFrame.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(120)
             .setInterpolator(DecelerateInterpolator())
             .start()
     }
@@ -752,6 +767,12 @@ class MainActivity : AppCompatActivity() {
             uiHandler.removeCallbacks(timerRunnable)
             uiHandler.postDelayed(timerRunnable, 1000L)
             updateShutterStyle(recording = true)
+            recBorder.animate().cancel()
+            recBorder.animate().alpha(1f).setDuration(140).setInterpolator(DecelerateInterpolator()).start()
+            viewfinderFrame.animate().cancel()
+            viewfinderFrame.scaleX = 1.012f
+            viewfinderFrame.scaleY = 1.012f
+            viewfinderFrame.animate().scaleX(1f).scaleY(1f).setDuration(140).setInterpolator(DecelerateInterpolator()).start()
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to start HEVC recorder", t)
             recorder.stop()
@@ -768,6 +789,12 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             statusText.visibility = View.GONE
             updateShutterStyle(recording = false)
+            recBorder.animate().cancel()
+            recBorder.animate().alpha(0f).setDuration(120).setInterpolator(DecelerateInterpolator()).start()
+            viewfinderFrame.animate().cancel()
+            viewfinderFrame.scaleX = 0.99f
+            viewfinderFrame.scaleY = 0.99f
+            viewfinderFrame.animate().scaleX(1f).scaleY(1f).setDuration(110).setInterpolator(DecelerateInterpolator()).start()
         }
     }
 
