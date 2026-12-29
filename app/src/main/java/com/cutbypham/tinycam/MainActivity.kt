@@ -12,6 +12,8 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
 import android.view.HapticFeedbackConstants
+import android.view.OrientationEventListener
+import android.view.Surface
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.widget.ImageView
@@ -60,6 +62,8 @@ class MainActivity : AppCompatActivity() {
     private var lutProcessor: LutSurfaceProcessor? = null
     private var lastCapturedUri: Uri? = null
     private var lastCapturedMime: String = "image/jpeg"
+    private var deviceOrientationDeg = 0
+    private var orientationListener: OrientationEventListener? = null
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -163,6 +167,38 @@ class MainActivity : AppCompatActivity() {
         }
 
         requestPermissionsAndStart()
+
+        orientationListener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                val snapped = when {
+                    orientation in 45..134 -> 90   // landscape right (top pointing right)
+                    orientation in 135..224 -> 180 // upside down
+                    orientation in 225..314 -> 270 // landscape left (top pointing left)
+                    else -> 0                      // portrait
+                }
+                if (snapped != deviceOrientationDeg) {
+                    deviceOrientationDeg = snapped
+                    val targetRot = when (snapped) {
+                        90 -> Surface.ROTATION_270
+                        180 -> Surface.ROTATION_180
+                        270 -> Surface.ROTATION_90
+                        else -> Surface.ROTATION_0
+                    }
+                    imageCapture?.targetRotation = targetRot
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        orientationListener?.enable()
+    }
+
+    override fun onPause() {
+        orientationListener?.disable()
+        super.onPause()
     }
 
     private fun requestPermissionsAndStart() {
@@ -311,13 +347,19 @@ class MainActivity : AppCompatActivity() {
         val isPortraitSensor = (sensorRot == 90 || sensorRot == 270)
         val w = if (isPortraitSensor) minOf(rawW, rawH) else maxOf(rawW, rawH)
         val h = if (isPortraitSensor) maxOf(rawW, rawH) else minOf(rawW, rawH)
+        val videoOrientationHint = when (deviceOrientationDeg) {
+            90 -> 90
+            180 -> 180
+            270 -> 270
+            else -> 0
+        }
         val recorder = HevcUnprocessedRecorder(
             this,
             w,
             h,
             fps = 30,
             bitrate = 35_000_000,
-            orientationHint = 0
+            orientationHint = videoOrientationHint
         )
         try {
             val encSurface = recorder.start { err ->
