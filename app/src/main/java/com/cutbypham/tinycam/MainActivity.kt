@@ -52,7 +52,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var shutterFlash: View
     private lateinit var flashToggle: TextView
     private lateinit var wbToggle: TextView
-    private lateinit var modeToggle: TextView
+    private lateinit var modeToggle: View
+    private lateinit var modePhotoIcon: ImageView
+    private lateinit var modeVideoIcon: ImageView
     private lateinit var flipButton: ImageView
     private lateinit var shutterButton: View
     private lateinit var statusText: TextView
@@ -130,6 +132,8 @@ class MainActivity : AppCompatActivity() {
             updateRepeatingRequest()
         }
         modeToggle = findViewById(R.id.modeToggle)
+        modePhotoIcon = findViewById(R.id.modePhotoIcon)
+        modeVideoIcon = findViewById(R.id.modeVideoIcon)
         flipButton = findViewById(R.id.flipButton)
         shutterButton = findViewById(R.id.shutterButton)
         statusText = findViewById(R.id.statusText)
@@ -176,14 +180,23 @@ class MainActivity : AppCompatActivity() {
             updateRepeatingRequest()
         }
 
-        modeToggle.setOnClickListener {
-            if (activeRecorder != null) return@setOnClickListener
+        modePhotoIcon.setOnClickListener {
+            if (activeRecorder != null || !isVideoMode) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            isVideoMode = !isVideoMode
-            modeToggle.setText(if (isVideoMode) R.string.mode_video else R.string.mode_photo)
+            isVideoMode = false
+            updateModePill()
             updateShutterStyle()
             updateRepeatingRequest()
         }
+        modeVideoIcon.setOnClickListener {
+            if (activeRecorder != null || isVideoMode) return@setOnClickListener
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            isVideoMode = true
+            updateModePill()
+            updateShutterStyle()
+            updateRepeatingRequest()
+        }
+        updateModePill()
 
         flipButton.setOnClickListener {
             if (activeRecorder != null) return@setOnClickListener
@@ -712,6 +725,22 @@ class MainActivity : AppCompatActivity() {
     private fun computeJpegRotation(): Int {
         val sign = if (activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT) -1 else 1
         return (sensorOrientation + deviceOrientationDeg * sign + 360) % 360
+    }
+
+    private fun updateModePill() {
+        val activeColor = 0xFF141414.toInt()
+        val inactiveColor = 0xFFFFFFFF.toInt()
+        if (isVideoMode) {
+            modePhotoIcon.background = null
+            modePhotoIcon.setColorFilter(inactiveColor)
+            modeVideoIcon.setBackgroundResource(R.drawable.bg_mode_selected)
+            modeVideoIcon.setColorFilter(activeColor)
+        } else {
+            modePhotoIcon.setBackgroundResource(R.drawable.bg_mode_selected)
+            modePhotoIcon.setColorFilter(activeColor)
+            modeVideoIcon.background = null
+            modeVideoIcon.setColorFilter(inactiveColor)
+        }
     }
 
     private fun updateFlashLabel() {
