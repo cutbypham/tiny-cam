@@ -609,24 +609,30 @@ class MainActivity : AppCompatActivity() {
             .setInterpolator(DecelerateInterpolator())
             .start()
 
-        // Crisp dark mechanical shutter blink inside the 3:4 viewfinder
+        // Unmistakable mirrorless shutter blink inside the 3:4 viewfinder
         shutterFlash.animate().cancel()
-        shutterFlash.alpha = 0.65f
+        shutterFlash.alpha = 0f
         shutterFlash.animate()
-            .alpha(0f)
-            .setDuration(85)
-            .setInterpolator(DecelerateInterpolator())
+            .alpha(0.92f)
+            .setDuration(28)
+            .withEndAction {
+                shutterFlash.animate()
+                    .alpha(0f)
+                    .setDuration(120)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
             .start()
 
-        // Subtle viewfinder snap-in settle so each shot feels instant
+        // Noticeable fast viewfinder punch-in settle so every shot feels crisp
         viewfinderFrame.animate().cancel()
-        viewfinderFrame.scaleX = 0.985f
-        viewfinderFrame.scaleY = 0.985f
+        viewfinderFrame.scaleX = 0.94f
+        viewfinderFrame.scaleY = 0.94f
         viewfinderFrame.animate()
             .scaleX(1f)
             .scaleY(1f)
-            .setDuration(120)
-            .setInterpolator(DecelerateInterpolator())
+            .setDuration(165)
+            .setInterpolator(OvershootInterpolator(1.5f))
             .start()
     }
 
