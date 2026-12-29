@@ -35,6 +35,8 @@ import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import android.util.Size
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
@@ -245,20 +247,30 @@ class MainActivity : AppCompatActivity() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             val provider = providerFuture.get()
-            val openGateSelector = ResolutionSelector.Builder()
+            val openGatePreviewSelector = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(2560, 1920),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                    )
+                )
+                .build()
+            val openGatePhotoSelector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                 .build()
 
             val previewBuilder = Preview.Builder()
-                .setResolutionSelector(openGateSelector)
+                .setResolutionSelector(openGatePreviewSelector)
             applyGentleDefaults(Camera2Interop.Extender(previewBuilder))
             val preview = previewBuilder.build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
 
             val imageBuilder = ImageCapture.Builder()
-                .setResolutionSelector(openGateSelector)
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setResolutionSelector(openGatePhotoSelector)
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
             applyGentleDefaults(Camera2Interop.Extender(imageBuilder))
             imageCapture = imageBuilder.build()
 
@@ -358,7 +370,7 @@ class MainActivity : AppCompatActivity() {
             w,
             h,
             fps = 30,
-            bitrate = 35_000_000,
+            bitrate = 45_000_000,
             orientationHint = videoOrientationHint
         )
         try {
