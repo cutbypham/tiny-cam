@@ -21,10 +21,9 @@ import kotlin.math.max
 import kotlin.math.pow
 
 /**
- * Crash-safe background RAW_SENSOR -> Natural JPEG (q95) developer queue.
- * Spills the raw Bayer buffer + tiny metadata file to `cacheDir/raw_queue/`
- * before closing the Image, so if Android kills the app mid-develop it resumes
- * cleanly on the next launch and deletes the temp files once saved.
+ * Crash-safe background RAW_SENSOR -> full-res 16 MP Natural JPEG (q95) developer queue.
+ * Spills raw Bayer + tiny metadata to `cacheDir/raw_queue/` before closing the Image,
+ * auto-resumes on launch if the OS killed the process, and deletes temp files once saved.
  */
 class RawToJpegPipeline(
     private val context: Context,
@@ -43,7 +42,6 @@ class RawToJpegPipeline(
         File(context.cacheDir, "raw_queue").apply { mkdirs() }
     }
 
-    /** Resume any unfinished RAW jobs spilled to cacheDir before a process kill. */
     fun resumePending() {
         val metaFiles = queueDir.listFiles { f -> f.extension == "meta" } ?: return
         for (meta in metaFiles.sortedBy { it.name }) {
@@ -81,7 +79,6 @@ class RawToJpegPipeline(
         val wbG = ((wb?.greenEven ?: 1.0f) + (wb?.greenOdd ?: 1.0f)) * 0.5f
         val wbB = wb?.blue ?: 1.6f
 
-        // Read the sensor's camera->sRGB Color Correction Matrix when available
         val ccm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
         val ccmVals = FloatArray(9) { 0f }
         if (ccm != null) {
@@ -162,37 +159,30 @@ class RawToJpegPipeline(
         rotationDegrees: Int,
         ccm: FloatArray
     ): String? {
-        val shorts = ShortArray(width * height)
+        val invRange = 1f / max(1f, whiteLevel - blackLevel[0])
         val bb = java.nio.ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
+
+        // Single linearized float plane (avoids repeated Short->Float & black-level subtraction)
+        val lin = FloatArray(width * height)
         for (y in 0 until height) {
             bb.position(y * rowStride)
+            val blRow = (y and 1) * 2
             val rowOff = y * width
             for (x in 0 until width) {
-                shorts[rowOff + x] = bb.short
+                val raw = (bb.short.toInt() and 0xFFFF).toFloat()
+                val v = (raw - blackLevel[blRow + (x and 1)]) * invRange
+                lin[rowOff + x] = if (v > 0f) v else 0f
             }
         }
 
-        // Half-res 2x2 Bayer binning -> instant, clean, noise-free RGB (2304x1728 on 16MP)
-        val outW = width / 2
-        val outH = height / 2
-        val pixels = IntArray(outW * outH)
-
-        val rGain = wbR / wbG
-        val bGain = wbB / wbG
-        val invRange = 1f / max(1f, whiteLevel - blackLevel[0])
-        // Auto-exposure pass: sample every 16th pixel to place scene median near 18% middle grey
-        val samples = FloatArray((outW / 8) * (outH / 8) + 1)
+        // Auto-exposure pass targeting 18% middle grey
+        val samples = FloatArray((width / 16) * (height / 16) + 1)
         var sCount = 0
-        for (oy in 0 until outH step 8) {
-            val y = oy * 2
+        for (y in 0 until height - 1 step 16) {
             val r0 = y * width
-            val r1 = (y + 1) * width
-            for (ox in 0 until outW step 8) {
+            for (x in 0 until width - 1 step 16) {
                 if (sCount >= samples.size) break
-                val x = ox * 2
-                val gAvg = (((shorts[r0 + x + 1].toInt() and 0xFFFF) - blackLevel[1]) +
-                    ((shorts[r1 + x].toInt() and 0xFFFF) - blackLevel[2])) * 0.5f * invRange
-                samples[sCount++] = max(0f, gAvg)
+                samples[sCount++] = lin[r0 + x + 1]
             }
         }
         val evGain = if (sCount > 16) {
@@ -203,88 +193,114 @@ class RawToJpegPipeline(
             3.2f
         }
 
-        // Middle-grey hyperbolic DRT constants (contrast = 1.28, mid_grey = 0.18)
+        // Precompute linear -> hyperbolic DRT -> sRGB LUT (4096 entries) for fast 16 MP encode
         val contrast = 1.28
         val k = 0.18.pow(contrast) * ((1.0 - 0.18) / 0.18)
+        val lutMax = 4.0f
+        val lutSize = 4096
+        val drtSrgbLut = FloatArray(lutSize) { i ->
+            val x = (i.toFloat() / (lutSize - 1)) * lutMax
+            val xp = x.toDouble().pow(contrast)
+            val d = (xp / (xp + k)).toFloat().coerceIn(0f, 1f)
+            linToSrgb(d)
+        }
+        val lutScale = (lutSize - 1) / lutMax
 
-        for (oy in 0 until outH) {
-            val y = oy * 2
-            val r0 = y * width
-            val r1 = (y + 1) * width
-            val pRow = oy * outW
-            for (ox in 0 until outW) {
-                val x = ox * 2
-                val v00 = ((shorts[r0 + x].toInt() and 0xFFFF) - blackLevel[0]) * invRange
-                val v01 = ((shorts[r0 + x + 1].toInt() and 0xFFFF) - blackLevel[1]) * invRange
-                val v10 = ((shorts[r1 + x].toInt() and 0xFFFF) - blackLevel[2]) * invRange
-                val v11 = ((shorts[r1 + x + 1].toInt() and 0xFFFF) - blackLevel[3]) * invRange
+        // CFA pattern color mapping: 0=R, 1=G, 2=B
+        val p00: Int; val p01: Int; val p10: Int; val p11: Int
+        when (cfa) {
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> { p00 = 0; p01 = 1; p10 = 1; p11 = 2 }
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> { p00 = 2; p01 = 1; p10 = 1; p11 = 0 }
+            CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> { p00 = 1; p01 = 0; p10 = 2; p11 = 1 }
+            else -> { p00 = 1; p01 = 2; p10 = 0; p11 = 1 }
+        }
+
+        val c00 = ccm[0]; val c01 = ccm[1]; val c02 = ccm[2]
+        val c10 = ccm[3]; val c11 = ccm[4]; val c12 = ccm[5]
+        val c20 = ccm[6]; val c21 = ccm[7]; val c22 = ccm[8]
+        val rScale = (wbR / wbG) * evGain
+        val gScale = evGain
+        val bScale = (wbB / wbG) * evGain
+        val inset = 0.12f
+        val oneMinusInset = 1f - inset
+        val sat = 1.12f
+
+        val pixels = IntArray(width * height)
+        for (y in 0 until height) {
+            val yUp = if (y > 0) y - 1 else y + 1
+            val yDn = if (y < height - 1) y + 1 else y - 1
+            val row = y * width
+            val rowUp = yUp * width
+            val rowDn = yDn * width
+            val isOddY = (y and 1) == 1
+
+            for (x in 0 until width) {
+                val xL = if (x > 0) x - 1 else x + 1
+                val xR = if (x < width - 1) x + 1 else x - 1
+                val isOddX = (x and 1) == 1
+                val kind = if (!isOddY) (if (!isOddX) p00 else p01) else (if (!isOddX) p10 else p11)
+                val idx = row + x
+                val cVal = lin[idx]
 
                 var r: Float
                 var g: Float
                 var b: Float
-                when (cfa) {
-                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> {
-                        r = v00; g = (v01 + v10) * 0.5f; b = v11
-                    }
-                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> {
-                        b = v00; g = (v01 + v10) * 0.5f; r = v11
-                    }
-                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> {
-                        g = (v00 + v11) * 0.5f; r = v01; b = v10
-                    }
-                    else -> { // GBRG
-                        g = (v00 + v11) * 0.5f; b = v01; r = v10
+                if (kind == 0) {
+                    r = cVal
+                    g = (lin[row + xL] + lin[row + xR] + lin[rowUp + x] + lin[rowDn + x]) * 0.25f
+                    b = (lin[rowUp + xL] + lin[rowUp + xR] + lin[rowDn + xL] + lin[rowDn + xR]) * 0.25f
+                } else if (kind == 2) {
+                    b = cVal
+                    g = (lin[row + xL] + lin[row + xR] + lin[rowUp + x] + lin[rowDn + x]) * 0.25f
+                    r = (lin[rowUp + xL] + lin[rowUp + xR] + lin[rowDn + xL] + lin[rowDn + xR]) * 0.25f
+                } else {
+                    g = cVal
+                    val rowNeighbor = if (!isOddY) (if (!isOddX) p01 else p00) else (if (!isOddX) p11 else p10)
+                    val hAvg = (lin[row + xL] + lin[row + xR]) * 0.5f
+                    val vAvg = (lin[rowUp + x] + lin[rowDn + x]) * 0.5f
+                    if (rowNeighbor == 0) {
+                        r = hAvg; b = vAvg
+                    } else {
+                        b = hAvg; r = vAvg
                     }
                 }
 
-                // White balance + auto-calibrated linear exposure gain
-                val lr = max(0f, r * rGain * evGain)
-                val lg = max(0f, g * evGain)
-                val lb = max(0f, b * bGain * evGain)
+                val lr = r * rScale
+                val lg = g * gScale
+                val lb = b * bScale
 
-                // Sensor -> sRGB Color Correction Matrix
-                r = max(0f, ccm[0] * lr + ccm[1] * lg + ccm[2] * lb)
-                g = max(0f, ccm[3] * lr + ccm[4] * lg + ccm[5] * lb)
-                b = max(0f, ccm[6] * lr + ccm[7] * lg + ccm[8] * lb)
+                r = c00 * lr + c01 * lg + c02 * lb
+                g = c10 * lr + c11 * lg + c12 * lb
+                b = c20 * lr + c21 * lg + c22 * lb
+                if (r < 0f) r = 0f
+                if (g < 0f) g = 0f
+                if (b < 0f) b = 0f
 
-                // AgX-style soft inset (0.12) before hyperbolic tone scale
                 val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                val inset = 0.12f
-                r = max(0f, r * (1f - inset) + luma * inset)
-                g = max(0f, g * (1f - inset) + luma * inset)
-                b = max(0f, b * (1f - inset) + luma * inset)
+                r = r * oneMinusInset + luma * inset
+                g = g * oneMinusInset + luma * inset
+                b = b * oneMinusInset + luma * inset
 
-                // Hyperbolic tone scale
-                val rp = r.toDouble().pow(contrast)
-                val gp = g.toDouble().pow(contrast)
-                val bp = b.toDouble().pow(contrast)
-                var dr = (rp / (rp + k)).toFloat()
-                var dg = (gp / (gp + k)).toFloat()
-                var db = (bp / (bp + k)).toFloat()
+                var dr = drtSrgbLut[(r * lutScale).toInt().coerceIn(0, lutSize - 1)]
+                var dg = drtSrgbLut[(g * lutScale).toInt().coerceIn(0, lutSize - 1)]
+                var db = drtSrgbLut[(b * lutScale).toInt().coerceIn(0, lutSize - 1)]
 
-                // Slight chroma restoration after inset
                 val dy = 0.2126f * dr + 0.7152f * dg + 0.0722f * db
-                val sat = 1.12f
                 dr = dy + (dr - dy) * sat
                 dg = dy + (dg - dy) * sat
                 db = dy + (db - dy) * sat
 
-                // sRGB encode
-                dr = linToSrgb(dr.coerceIn(0f, 1f))
-                dg = linToSrgb(dg.coerceIn(0f, 1f))
-                db = linToSrgb(db.coerceIn(0f, 1f))
-
                 val ir = (dr * 255f + 0.5f).toInt().coerceIn(0, 255)
                 val ig = (dg * 255f + 0.5f).toInt().coerceIn(0, 255)
                 val ib = (db * 255f + 0.5f).toInt().coerceIn(0, 255)
-                pixels[pRow + ox] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
+                pixels[idx] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
             }
         }
 
-        val rawBmp = Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+        val rawBmp = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
         val finalBmp = if (rotationDegrees != 0) {
             val m = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-            Bitmap.createBitmap(rawBmp, 0, 0, outW, outH, m, true).also { rawBmp.recycle() }
+            Bitmap.createBitmap(rawBmp, 0, 0, width, height, m, true).also { rawBmp.recycle() }
         } else {
             rawBmp
         }
