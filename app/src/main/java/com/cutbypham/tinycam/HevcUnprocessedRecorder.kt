@@ -28,7 +28,8 @@ class HevcUnprocessedRecorder(
     private val width: Int,
     private val height: Int,
     private val fps: Int = 30,
-    private val bitrate: Int = 35_000_000
+    private val bitrate: Int = 35_000_000,
+    private val orientationHint: Int = 90
 ) {
     private val running = AtomicBoolean(false)
     private var videoCodec: MediaCodec? = null
@@ -74,7 +75,9 @@ class HevcUnprocessedRecorder(
         outputUri = uri
         pfd = context.contentResolver.openFileDescriptor(uri, "rw")
             ?: error("Failed to open video file descriptor")
-        muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+            setOrientationHint(((orientationHint % 360) + 360) % 360)
+        }
 
         // Video encoder: H.265 (HEVC) with explicit BT.709 (1-1-1) tags
         val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {

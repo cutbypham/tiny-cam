@@ -306,7 +306,15 @@ class MainActivity : AppCompatActivity() {
         // Keep even dimensions matching the 4:3 open-gate stream (landscape sensor orientation)
         val w = (processor.lastInputWidth / 2) * 2
         val h = (processor.lastInputHeight / 2) * 2
-        val recorder = HevcUnprocessedRecorder(this, w, h, fps = 30, bitrate = 35_000_000)
+        val rotation = boundCamera?.cameraInfo?.sensorRotationDegrees ?: 90
+        val recorder = HevcUnprocessedRecorder(
+            this,
+            w,
+            h,
+            fps = 30,
+            bitrate = 35_000_000,
+            orientationHint = rotation
+        )
         try {
             val encSurface = recorder.start { err ->
                 runOnUiThread {
