@@ -6,7 +6,9 @@ import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.media.Image
+import android.media.MediaScannerConnection
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import android.util.Log
 import java.io.File
@@ -237,25 +239,39 @@ class RawToJpegPipeline(
         ) ?: return null
 
         val name = "TC_RAW_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())}.jpg"
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
                 put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TinyCam")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
-        }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        if (uri != null) {
-            context.contentResolver.openOutputStream(uri)?.use { out ->
-                finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                }
                 val done = ContentValues().apply {
                     put(MediaStore.Images.Media.IS_PENDING, 0)
                 }
                 runCatching { context.contentResolver.update(uri, done, null, null) }
             }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                "TinyCam"
+            ).apply { mkdirs() }
+            val outFile = File(dir, name)
+            outFile.outputStream().use { out ->
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            }
+            MediaScannerConnection.scanFile(
+                context,
+                arrayOf(outFile.absolutePath),
+                arrayOf("image/jpeg"),
+                null
+            )
         }
         finalBmp.recycle()
         return name

@@ -10,11 +10,14 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
+import android.media.MediaScannerConnection
 import android.os.Build
+import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,6 +41,7 @@ class HevcUnprocessedRecorder(
     private var muxer: MediaMuxer? = null
     private var pfd: ParcelFileDescriptor? = null
     private var outputUri: android.net.Uri? = null
+    private var legacyOutputFile: File? = null
 
     private var videoTrackIndex = -1
     private var audioTrackIndex = -1
@@ -62,21 +66,32 @@ class HevcUnprocessedRecorder(
         val name = "TC_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())}.mp4"
         outputDisplayName = name
 
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
                 put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/TinyCam")
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
-        }
-        val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: error("Failed to create MediaStore video entry")
-        outputUri = uri
-        pfd = context.contentResolver.openFileDescriptor(uri, "rw")
-            ?: error("Failed to open video file descriptor")
-        muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
-            setOrientationHint(((orientationHint % 360) + 360) % 360)
+            val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("Failed to create MediaStore video entry")
+            outputUri = uri
+            pfd = context.contentResolver.openFileDescriptor(uri, "rw")
+                ?: error("Failed to open video file descriptor")
+            muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+                setOrientationHint(((orientationHint % 360) + 360) % 360)
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                "TinyCam"
+            ).apply { mkdirs() }
+            val outFile = File(dir, name)
+            legacyOutputFile = outFile
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+                setOrientationHint(((orientationHint % 360) + 360) % 360)
+            }
         }
 
         // Video encoder: H.265 (HEVC) with explicit BT.709 (1-1-1) tags
@@ -149,8 +164,20 @@ class HevcUnprocessedRecorder(
                 }
                 runCatching { context.contentResolver.update(uri, done, null, null) }
             }
+        } else {
+            legacyOutputFile?.let { file ->
+                if (file.exists()) {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(file.absolutePath),
+                        arrayOf("video/mp4"),
+                        null
+                    )
+                }
+            }
         }
         outputUri = null
+        legacyOutputFile = null
         saveCalibratedGain()
 
         videoCodec = null
