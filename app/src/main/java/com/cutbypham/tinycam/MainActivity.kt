@@ -49,7 +49,6 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var previewSurface: SurfaceView
     private lateinit var wbToggle: TextView
-    private lateinit var galleryButton: ImageView
     private lateinit var modeToggle: TextView
     private lateinit var flipButton: TextView
     private lateinit var shutterButton: View
@@ -104,7 +103,6 @@ class MainActivity : AppCompatActivity() {
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         previewSurface = findViewById(R.id.previewSurface)
         wbToggle = findViewById(R.id.wbToggle)
-        galleryButton = findViewById(R.id.galleryButton)
         modeToggle = findViewById(R.id.modeToggle)
         flipButton = findViewById(R.id.flipButton)
         shutterButton = findViewById(R.id.shutterButton)
@@ -125,17 +123,6 @@ class MainActivity : AppCompatActivity() {
         lockDaylightWb = prefs.getBoolean(KEY_LOCK_DAYLIGHT_WB, false)
         wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
 
-        galleryButton.outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setOval(0, 0, view.width, view.height)
-            }
-        }
-        galleryButton.clipToOutline = true
-        galleryButton.setOnClickListener {
-            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            openInTinyPhotos()
-        }
-
         loadedLut = runCatching {
             CubeLut.fromAsset(this, "luts/cbp_natural_android_srgb_33.cube")
         }.onFailure {
@@ -149,16 +136,9 @@ class MainActivity : AppCompatActivity() {
             context = this,
             onQueueChanged = { pending ->
                 pendingCaptureCount = pending
-                runOnUiThread {
-                    if (activeRecorder == null) {
-                        statusText.text = if (pending > 0) "DEV $pending" else ""
-                        statusText.visibility = if (pending > 0) View.VISIBLE else View.GONE
-                    }
-                }
             },
             onSaved = { _ ->
-                // Silent save; gallery thumbnail is updated directly from latest file if needed.
-                updateLatestThumbnail()
+                // Silent background save for instant UI feel.
             }
         ).also { it.resumePending() }
 
@@ -236,8 +216,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-
-        updateLatestThumbnail()
     }
 
     override fun onResume() {
@@ -525,9 +503,6 @@ class MainActivity : AppCompatActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             contentResolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
         }
-        lastCapturedUri = uri
-        lastCapturedMime = "image/jpeg"
-        runOnUiThread { galleryButton.setImageURI(uri) }
     }
 
     private fun toggleVideo() {
@@ -580,8 +555,7 @@ class MainActivity : AppCompatActivity() {
         existing.stop()
         activeRecorder = null
         runOnUiThread {
-            statusText.text = if (pendingCaptureCount > 0) "DEV $pendingCaptureCount" else ""
-            statusText.visibility = if (pendingCaptureCount > 0) View.VISIBLE else View.GONE
+            statusText.visibility = View.GONE
             updateShutterStyle(recording = false)
         }
     }
@@ -626,47 +600,6 @@ class MainActivity : AppCompatActivity() {
     private fun computeJpegRotation(): Int {
         val sign = if (activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT) -1 else 1
         return (sensorOrientation + deviceOrientationDeg * sign + 360) % 360
-    }
-
-    private fun updateLatestThumbnail() {
-        val projection = arrayOf(MediaStore.Images.Media._ID)
-        val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
-        val sel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
-        } else null
-        val args = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) arrayOf("%TinyCam%") else null
-        runCatching {
-            contentResolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, projection, sel, args, sort)?.use { c ->
-                if (c.moveToFirst()) {
-                    val id = c.getLong(0)
-                    val uri = Uri.withAppendedPath(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id.toString())
-                    lastCapturedUri = uri
-                    lastCapturedMime = "image/jpeg"
-                    runOnUiThread { galleryButton.setImageURI(uri) }
-                }
-            }
-        }
-    }
-
-    private fun openInTinyPhotos() {
-        val uri = lastCapturedUri
-        if (uri != null) {
-            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, lastCapturedMime)
-                setPackage(TINY_PHOTOS_PKG)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            if (viewIntent.resolveActivity(packageManager) != null) {
-                startActivity(viewIntent)
-                return
-            }
-        }
-        val launch = packageManager.getLaunchIntentForPackage(TINY_PHOTOS_PKG)
-        if (launch != null) {
-            startActivity(launch)
-        } else {
-            Toast.makeText(this, "tiny-photos not installed", Toast.LENGTH_SHORT).show()
-        }
     }
 
     private fun updateShutterStyle(recording: Boolean = activeRecorder != null) {

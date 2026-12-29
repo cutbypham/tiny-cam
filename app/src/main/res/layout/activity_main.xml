@@ -54,14 +54,9 @@
             android:gravity="center"
             android:orientation="horizontal">
 
-            <ImageView
-                android:id="@+id/galleryButton"
+            <View
                 android:layout_width="48dp"
-                android:layout_height="48dp"
-                android:background="@drawable/bg_gallery_thumb"
-                android:clipToOutline="true"
-                android:contentDescription="Gallery"
-                android:scaleType="centerCrop" />
+                android:layout_height="48dp" />
 
             <View
                 android:id="@+id/shutterButton"
