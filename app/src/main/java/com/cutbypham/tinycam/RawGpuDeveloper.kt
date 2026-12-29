@@ -132,7 +132,6 @@ class RawGpuDeveloper {
         GLES30.glUniform2i(GLES30.glGetUniformLocation(program, "uOutSize"), outW, outH)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uCfa"), cfa)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uRotation"), rot)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uZoom"), zoomRatio.coerceAtLeast(1.0f))
         GLES30.glUniform4f(
             GLES30.glGetUniformLocation(program, "uBlackLevel"),
             blackLevel[0], blackLevel[1], blackLevel[2], blackLevel[3]
@@ -192,6 +191,16 @@ class RawGpuDeveloper {
         bmp.copyPixelsFromBuffer(readBuf)
 
         cleanupPass(fbo, texIds)
+        val z = zoomRatio.coerceAtLeast(1.0f)
+        if (z > 1.01f) {
+            val cropW = (outW / z).toInt().coerceIn(64, outW)
+            val cropH = (outH / z).toInt().coerceIn(64, outH)
+            val left = (outW - cropW) / 2
+            val top = (outH - cropH) / 2
+            val cropped = Bitmap.createBitmap(bmp, left, top, cropW, cropH)
+            if (cropped !== bmp) bmp.recycle()
+            return cropped
+        }
         return bmp
     }
 
@@ -298,7 +307,6 @@ uniform ivec2 uRawSize;
 uniform ivec2 uOutSize;
 uniform int uCfa;
 uniform int uRotation;
-uniform float uZoom;
 uniform vec4 uBlackLevel;
 uniform float uInvRange;
 uniform vec3 uWbScale;
@@ -330,13 +338,7 @@ vec3 linToSrgb(vec3 c) {
 }
 
 void main() {
-    ivec2 rawOp = ivec2(gl_FragCoord.xy);
-    ivec2 op = rawOp;
-    if (uZoom > 1.01) {
-        vec2 uv = (vec2(rawOp) + 0.5) / vec2(uOutSize);
-        vec2 zUv = (uv - 0.5) / uZoom + 0.5;
-        op = clamp(ivec2(zUv * vec2(uOutSize)), ivec2(0), uOutSize - ivec2(1));
-    }
+    ivec2 op = ivec2(gl_FragCoord.xy);
     ivec2 p;
     if (uRotation == 90) {
         p = ivec2(op.y, uRawSize.y - 1 - op.x);
