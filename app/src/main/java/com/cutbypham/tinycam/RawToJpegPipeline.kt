@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
+import java.io.File
 import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -20,9 +21,10 @@ import kotlin.math.max
 import kotlin.math.pow
 
 /**
- * Background RAW_SENSOR -> Natural JPEG (q95) developer queue.
- * Copies the raw Bayer buffer immediately on shutter so the camera stays responsive,
- * then runs demosaic + white balance + AgX-style hyperbolic DRT + JPEG encode off the UI thread.
+ * Crash-safe background RAW_SENSOR -> Natural JPEG (q95) developer queue.
+ * Spills the raw Bayer buffer + tiny metadata file to `cacheDir/raw_queue/`
+ * before closing the Image, so if Android kills the app mid-develop it resumes
+ * cleanly on the next launch and deletes the temp files once saved.
  */
 class RawToJpegPipeline(
     private val context: Context,
@@ -35,6 +37,23 @@ class RawToJpegPipeline(
             Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
             r.run()
         }, "TinyCam-RAW")
+    }
+
+    private val queueDir: File by lazy {
+        File(context.cacheDir, "raw_queue").apply { mkdirs() }
+    }
+
+    /** Resume any unfinished RAW jobs spilled to cacheDir before a process kill. */
+    fun resumePending() {
+        val metaFiles = queueDir.listFiles { f -> f.extension == "meta" } ?: return
+        for (meta in metaFiles.sortedBy { it.name }) {
+            val rawFile = File(queueDir, "${meta.nameWithoutExtension}.raw")
+            if (!rawFile.exists()) {
+                meta.delete()
+                continue
+            }
+            enqueueJob(meta, rawFile)
+        }
     }
 
     fun submit(
@@ -62,16 +81,47 @@ class RawToJpegPipeline(
         val wbG = ((wb?.greenEven ?: 1.0f) + (wb?.greenOdd ?: 1.0f)) * 0.5f
         val wbB = wb?.blue ?: 1.6f
 
+        val stamp = "${System.currentTimeMillis()}"
+        val rawFile = File(queueDir, "$stamp.raw")
+        val metaFile = File(queueDir, "$stamp.meta")
+        rawFile.writeBytes(rawBytes)
+        metaFile.writeText(
+            listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees)
+                .joinToString(",")
+        )
+        enqueueJob(metaFile, rawFile)
+    }
+
+    private fun enqueueJob(metaFile: File, rawFile: File) {
         val count = pendingCount.incrementAndGet()
         onQueueChanged(count)
 
         worker.execute {
             try {
-                val name = developAndSave(rawBytes, width, height, rowStride, cfa, bl, whiteLevel, wbR, wbG, wbB, rotationDegrees)
-                if (name != null) onSaved(name)
+                val p = metaFile.readText().trim().split(",")
+                if (p.size >= 13 && rawFile.exists()) {
+                    val rawBytes = rawFile.readBytes()
+                    val bl = floatArrayOf(p[4].toFloat(), p[5].toFloat(), p[6].toFloat(), p[7].toFloat())
+                    val name = developAndSave(
+                        rawBytes,
+                        p[0].toInt(),
+                        p[1].toInt(),
+                        p[2].toInt(),
+                        p[3].toInt(),
+                        bl,
+                        p[8].toFloat(),
+                        p[9].toFloat(),
+                        p[10].toFloat(),
+                        p[11].toFloat(),
+                        p[12].toInt()
+                    )
+                    if (name != null) onSaved(name)
+                }
             } catch (t: Throwable) {
                 Log.e(TAG, "RAW develop failed", t)
             } finally {
+                runCatching { rawFile.delete() }
+                runCatching { metaFile.delete() }
                 onQueueChanged(pendingCount.decrementAndGet())
             }
         }

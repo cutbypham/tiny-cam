@@ -49,6 +49,7 @@ class MainActivity : AppCompatActivity() {
     private var boundCamera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var activeRecorder: HevcUnprocessedRecorder? = null
+    private var rawPipeline: RawToJpegPipeline? = null
     private var loadedLut: CubeLut? = null
     private var lutProcessor: LutSurfaceProcessor? = null
 
@@ -87,6 +88,22 @@ class MainActivity : AppCompatActivity() {
         lutProcessor = LutSurfaceProcessor(loadedLut).also {
             it.lutEnabled = loadedLut != null
         }
+        rawPipeline = RawToJpegPipeline(
+            context = this,
+            onQueueChanged = { pending ->
+                runOnUiThread {
+                    if (activeRecorder == null) {
+                        statusText.text = if (pending > 0) "DEV $pending" else ""
+                        statusText.visibility = if (pending > 0) View.VISIBLE else View.GONE
+                    }
+                }
+            },
+            onSaved = { name ->
+                runOnUiThread {
+                    Toast.makeText(this, "Saved $name", Toast.LENGTH_SHORT).show()
+                }
+            }
+        ).also { it.resumePending() }
 
         wbToggle.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -299,6 +316,8 @@ class MainActivity : AppCompatActivity() {
             it.stop()
         }
         activeRecorder = null
+        rawPipeline?.shutdown()
+        rawPipeline = null
         lutProcessor?.release()
         lutProcessor = null
         super.onDestroy()
