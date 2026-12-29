@@ -392,7 +392,7 @@ class LutSurfaceProcessor(
     }
 
     fun createCameraEffect(): CameraEffect {
-        val targets = CameraEffect.PREVIEW or CameraEffect.IMAGE_CAPTURE
+        val targets = CameraEffect.PREVIEW
         return object : CameraEffect(
             targets,
             glExecutor,
