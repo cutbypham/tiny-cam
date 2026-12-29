@@ -16,6 +16,7 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
 import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
@@ -175,6 +176,7 @@ class MainActivity : AppCompatActivity() {
             isVideoMode = !isVideoMode
             modeToggle.setText(if (isVideoMode) R.string.mode_video else R.string.mode_photo)
             updateShutterStyle()
+            updateRepeatingRequest()
         }
 
         flipButton.setOnClickListener {
@@ -197,6 +199,14 @@ class MainActivity : AppCompatActivity() {
             }
             it.performHapticFeedback(feedback)
             if (isVideoMode) toggleVideo() else takePhoto()
+        }
+
+        previewSurface.setOnTouchListener { v, event ->
+            if (event.action == android.view.MotionEvent.ACTION_UP) {
+                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                triggerTapToFocus(event.x / v.width.coerceAtLeast(1), event.y / v.height.coerceAtLeast(1))
+            }
+            true
         }
 
         previewSurface.holder.addCallback(object : SurfaceHolder.Callback {
@@ -372,7 +382,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyCommonParams(builder: CaptureRequest.Builder) {
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        builder.set(
+            CaptureRequest.CONTROL_AF_MODE,
+            if (isVideoMode) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        )
         builder.set(
             CaptureRequest.CONTROL_AWB_MODE,
             if (lockDaylightWb) CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
@@ -396,6 +410,47 @@ class MainActivity : AppCompatActivity() {
         val handler = cameraHandler ?: return
         applyCommonParams(builder)
         runCatching { session.setRepeatingRequest(builder.build(), null, handler) }
+    }
+
+    private fun triggerTapToFocus(normX: Float, normY: Float) {
+        val session = captureSession ?: return
+        val builder = previewRequestBuilder ?: return
+        val chars = cameraCharacteristics ?: return
+        val handler = cameraHandler ?: return
+        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+
+        // Map portrait view coords (0..1) to landscape sensor coords
+        val sx: Float
+        val sy: Float
+        if (sensorOrientation == 90) {
+            sx = normY
+            sy = 1f - normX
+        } else if (sensorOrientation == 270) {
+            sx = 1f - normY
+            sy = normX
+        } else {
+            sx = normX
+            sy = normY
+        }
+
+        val cx = (sx * activeArray.width()).toInt()
+        val cy = (sy * activeArray.height()).toInt()
+        val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).toInt()
+        val left = (cx - half).coerceIn(activeArray.left, activeArray.right - 2)
+        val top = (cy - half).coerceIn(activeArray.top, activeArray.bottom - 2)
+        val right = (left + half * 2).coerceAtMost(activeArray.right)
+        val bottom = (top + half * 2).coerceAtMost(activeArray.bottom)
+        val rect = MeteringRectangle(left, top, right - left, bottom - top, MeteringRectangle.METERING_WEIGHT_MAX)
+
+        runCatching {
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(rect))
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(rect))
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+            session.capture(builder.build(), null, handler)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            session.setRepeatingRequest(builder.build(), null, handler)
+        }
     }
 
     private fun takePhoto() {
