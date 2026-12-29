@@ -29,14 +29,6 @@ import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.FallbackStrategy
-import androidx.camera.video.MediaStoreOutputOptions
-import androidx.camera.video.Quality
-import androidx.camera.video.QualitySelector
-import androidx.camera.video.Recorder
-import androidx.camera.video.Recording
-import androidx.camera.video.VideoCapture
-import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
@@ -56,8 +48,7 @@ class MainActivity : AppCompatActivity() {
     private var lockDaylightWb = false
     private var boundCamera: Camera? = null
     private var imageCapture: ImageCapture? = null
-    private var videoCapture: VideoCapture<Recorder>? = null
-    private var activeRecording: Recording? = null
+    private var activeRecorder: HevcUnprocessedRecorder? = null
     private var loadedLut: CubeLut? = null
     private var lutProcessor: LutSurfaceProcessor? = null
 
@@ -106,7 +97,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         modeToggle.setOnClickListener {
-            if (activeRecording != null) return@setOnClickListener
+            if (activeRecorder != null) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             isVideoMode = !isVideoMode
             modeToggle.setText(if (isVideoMode) R.string.mode_video else R.string.mode_photo)
@@ -114,7 +105,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         flipButton.setOnClickListener {
-            if (activeRecording != null) return@setOnClickListener
+            if (activeRecorder != null) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraSelector.LENS_FACING_FRONT
@@ -198,21 +189,10 @@ class MainActivity : AppCompatActivity() {
             applyGentleDefaults(Camera2Interop.Extender(imageBuilder))
             imageCapture = imageBuilder.build()
 
-            val qualitySelector = QualitySelector.fromOrderedList(
-                listOf(Quality.UHD, Quality.FHD, Quality.HD, Quality.SD),
-                FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
-            )
-            val recorder = Recorder.Builder()
-                .setAspectRatio(AspectRatio.RATIO_4_3)
-                .setQualitySelector(qualitySelector)
-                .build()
-            videoCapture = VideoCapture.withOutput(recorder)
-
             val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
             val useCaseGroupBuilder = UseCaseGroup.Builder()
                 .addUseCase(preview)
                 .addUseCase(imageCapture!!)
-                .addUseCase(videoCapture!!)
             lutProcessor?.let { useCaseGroupBuilder.addEffect(it.createCameraEffect()) }
 
             provider.unbindAll()
@@ -269,56 +249,42 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleVideo() {
-        val vc = videoCapture ?: return
-        val existing = activeRecording
+        val processor = lutProcessor ?: return
+        val existing = activeRecorder
         if (existing != null) {
-            existing.stop()
-            activeRecording = null
+            processor.detachRecordingSurface()
+            val savedName = existing.stop()
+            activeRecorder = null
+            statusText.visibility = View.GONE
+            updateShutterStyle(recording = false)
+            Toast.makeText(this, "Saved $savedName", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val name = "TC_${SimpleDateFormat(NAME_FMT, Locale.US).format(System.currentTimeMillis())}.mp4"
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/TinyCam")
-            }
-        }
-        val output = MediaStoreOutputOptions.Builder(
-            contentResolver,
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        ).setContentValues(values).build()
-
-        var pending = vc.output.prepareRecording(this, output)
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            pending = pending.withAudioEnabled()
-        }
-
-        activeRecording = pending.start(ContextCompat.getMainExecutor(this)) { event ->
-            when (event) {
-                is VideoRecordEvent.Start -> {
-                    statusText.text = "REC"
-                    statusText.visibility = View.VISIBLE
-                    updateShutterStyle(recording = true)
-                }
-                is VideoRecordEvent.Finalize -> {
-                    statusText.visibility = View.GONE
-                    activeRecording = null
-                    updateShutterStyle(recording = false)
-                    if (!event.hasError()) {
-                        Toast.makeText(this, "Saved $name", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Log.e(TAG, "Video error: ${event.cause}")
-                    }
+        // Keep even dimensions matching the 4:3 open-gate stream (landscape sensor orientation)
+        val w = (processor.lastInputWidth / 2) * 2
+        val h = (processor.lastInputHeight / 2) * 2
+        val recorder = HevcUnprocessedRecorder(this, w, h, fps = 30, bitrate = 35_000_000)
+        try {
+            val encSurface = recorder.start { err ->
+                runOnUiThread {
+                    Log.e(TAG, "HEVC recorder error", err)
+                    Toast.makeText(this, "Recording error", Toast.LENGTH_SHORT).show()
                 }
             }
+            processor.attachRecordingSurface(encSurface, w, h)
+            activeRecorder = recorder
+            statusText.text = "REC · HEVC"
+            statusText.visibility = View.VISIBLE
+            updateShutterStyle(recording = true)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to start HEVC recorder", t)
+            recorder.stop()
+            Toast.makeText(this, "Failed to start video", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun updateShutterStyle(recording: Boolean = activeRecording != null) {
+    private fun updateShutterStyle(recording: Boolean = activeRecorder != null) {
         val resId = when {
             recording -> R.drawable.shutter_video_recording
             isVideoMode -> R.drawable.shutter_video_idle
@@ -328,6 +294,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        activeRecorder?.let {
+            lutProcessor?.detachRecordingSurface()
+            it.stop()
+        }
+        activeRecorder = null
         lutProcessor?.release()
         lutProcessor = null
         super.onDestroy()

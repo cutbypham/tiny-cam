@@ -1,0 +1,299 @@
+package com.cutbypham.tinycam
+
+import android.annotation.SuppressLint
+import android.content.ContentValues
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.media.MediaRecorder
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
+import android.util.Log
+import android.view.Surface
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Tiny custom H.265 (HEVC) + UNPROCESSED mic AAC MediaCodec/MediaMuxer recorder.
+ * Writes explicit BT.709 (1-1-1) color metadata so exports match DaVinci Resolve and YouTube.
+ */
+class HevcUnprocessedRecorder(
+    private val context: Context,
+    private val width: Int,
+    private val height: Int,
+    private val fps: Int = 30,
+    private val bitrate: Int = 35_000_000
+) {
+    private val running = AtomicBoolean(false)
+    private var videoCodec: MediaCodec? = null
+    private var audioCodec: MediaCodec? = null
+    private var audioRecord: AudioRecord? = null
+    private var muxer: MediaMuxer? = null
+    private var pfd: ParcelFileDescriptor? = null
+
+    private var videoTrackIndex = -1
+    private var audioTrackIndex = -1
+    @Volatile
+    private var muxerStarted = false
+    private val muxerLock = Any()
+
+    private var videoThread: Thread? = null
+    private var audioThread: Thread? = null
+
+    var inputSurface: Surface? = null
+        private set
+    var outputDisplayName: String = ""
+        private set
+
+    fun start(onError: (Throwable) -> Unit): Surface {
+        val name = "TC_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())}.mp4"
+        outputDisplayName = name
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/TinyCam")
+            }
+        }
+        val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("Failed to create MediaStore video entry")
+        pfd = context.contentResolver.openFileDescriptor(uri, "rw")
+            ?: error("Failed to open video file descriptor")
+        muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+
+        // Video encoder: H.265 (HEVC) with explicit BT.709 (1-1-1) tags
+        val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+        }
+        val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+        vCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val surface = vCodec.createInputSurface()
+        vCodec.start()
+        videoCodec = vCodec
+        inputSurface = surface
+
+        // Audio encoder: AAC 48kHz mono 192kbps from UNPROCESSED mic (fallback: CAMCORDER)
+        val aFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, 1).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
+        }
+        val aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        aCodec.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        aCodec.start()
+        audioCodec = aCodec
+
+        audioRecord = createAudioRecord()
+        audioRecord?.startRecording()
+
+        running.set(true)
+        videoThread = Thread({ drainVideo(vCodec, onError) }, "TinyCam-HEVC").apply { start() }
+        audioThread = Thread({ pumpAudio(aCodec, onError) }, "TinyCam-Audio").apply { start() }
+
+        return surface
+    }
+
+    fun stop(): String {
+        if (!running.compareAndSet(true, false)) return outputDisplayName
+        runCatching { videoCodec?.signalEndOfInputStream() }
+        runCatching { audioRecord?.stop() }
+        runCatching { videoThread?.join(2500) }
+        runCatching { audioThread?.join(2500) }
+
+        runCatching { audioRecord?.release() }
+        runCatching { videoCodec?.stop(); videoCodec?.release() }
+        runCatching { audioCodec?.stop(); audioCodec?.release() }
+        runCatching { inputSurface?.release() }
+
+        synchronized(muxerLock) {
+            if (muxerStarted) {
+                runCatching { muxer?.stop() }
+            }
+            runCatching { muxer?.release() }
+            muxerStarted = false
+        }
+        runCatching { pfd?.close() }
+
+        videoCodec = null
+        audioCodec = null
+        audioRecord = null
+        inputSurface = null
+        muxer = null
+        pfd = null
+        return outputDisplayName
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(): AudioRecord? {
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+        val bufSize = minBuf * 2
+
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.UNPROCESSED,
+            MediaRecorder.AudioSource.CAMCORDER
+        )
+        for (src in sources) {
+            try {
+                val rec = AudioRecord(
+                    src,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+                )
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    Log.i(TAG, "AudioRecord initialized with source=$src")
+                    return rec
+                }
+                rec.release()
+            } catch (t: Throwable) {
+                Log.w(TAG, "AudioRecord source=$src failed", t)
+            }
+        }
+        return null
+    }
+
+    private fun tryStartMuxerLocked() {
+        if (muxerStarted) return
+        val needAudio = audioRecord != null
+        if (videoTrackIndex >= 0 && (!needAudio || audioTrackIndex >= 0)) {
+            muxer?.start()
+            muxerStarted = true
+            Log.i(TAG, "Muxer started (video=$videoTrackIndex, audio=$audioTrackIndex)")
+        }
+    }
+
+    private fun drainVideo(codec: MediaCodec, onError: (Throwable) -> Unit) {
+        val info = MediaCodec.BufferInfo()
+        var firstPtsUs = -1L
+        try {
+            while (true) {
+                val idx = codec.dequeueOutputBuffer(info, 10_000)
+                if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    synchronized(muxerLock) {
+                        if (videoTrackIndex < 0) {
+                            videoTrackIndex = muxer?.addTrack(codec.outputFormat) ?: -1
+                            tryStartMuxerLocked()
+                        }
+                    }
+                } else if (idx >= 0) {
+                    val buf = codec.getOutputBuffer(idx)
+                    if (buf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        synchronized(muxerLock) {
+                            if (muxerStarted) {
+                                if (firstPtsUs < 0) firstPtsUs = info.presentationTimeUs
+                                info.presentationTimeUs = (info.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
+                                buf.position(info.offset)
+                                buf.limit(info.offset + info.size)
+                                muxer?.writeSampleData(videoTrackIndex, buf, info)
+                            }
+                        }
+                    }
+                    codec.releaseOutputBuffer(idx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                } else if (!running.get()) {
+                    // Drain briefly after stop
+                    continue
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Video drain error", t)
+            onError(t)
+        }
+    }
+
+    private fun pumpAudio(codec: MediaCodec, onError: (Throwable) -> Unit) {
+        val rec = audioRecord ?: return
+        val pcm = ByteArray(2048)
+        val info = MediaCodec.BufferInfo()
+        var totalSamples = 0L
+        try {
+            while (running.get()) {
+                val read = rec.read(pcm, 0, pcm.size)
+                if (read > 0) {
+                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        inBuf?.clear()
+                        inBuf?.put(pcm, 0, read)
+                        val ptsUs = (totalSamples * 1_000_000L) / SAMPLE_RATE
+                        totalSamples += read / 2
+                        codec.queueInputBuffer(inIdx, 0, read, ptsUs, 0)
+                    }
+                }
+                drainAudioOutput(codec, info)
+            }
+            val inIdx = codec.dequeueInputBuffer(10_000)
+            if (inIdx >= 0) {
+                val ptsUs = (totalSamples * 1_000_000L) / SAMPLE_RATE
+                codec.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            }
+            while (true) {
+                val outIdx = codec.dequeueOutputBuffer(info, 10_000)
+                if (outIdx >= 0) {
+                    writeAudioSample(codec, outIdx, info)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    break
+                }
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Audio pump error", t)
+            onError(t)
+        }
+    }
+
+    private fun drainAudioOutput(codec: MediaCodec, info: MediaCodec.BufferInfo) {
+        while (true) {
+            val outIdx = codec.dequeueOutputBuffer(info, 0)
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                synchronized(muxerLock) {
+                    if (audioTrackIndex < 0) {
+                        audioTrackIndex = muxer?.addTrack(codec.outputFormat) ?: -1
+                        tryStartMuxerLocked()
+                    }
+                }
+            } else if (outIdx >= 0) {
+                writeAudioSample(codec, outIdx, info)
+            } else {
+                break
+            }
+        }
+    }
+
+    private fun writeAudioSample(codec: MediaCodec, outIdx: Int, info: MediaCodec.BufferInfo) {
+        val buf = codec.getOutputBuffer(outIdx)
+        if (buf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+            synchronized(muxerLock) {
+                if (muxerStarted) {
+                    buf.position(info.offset)
+                    buf.limit(info.offset + info.size)
+                    muxer?.writeSampleData(audioTrackIndex, buf, info)
+                }
+            }
+        }
+        codec.releaseOutputBuffer(outIdx, false)
+    }
+
+    companion object {
+        private const val TAG = "HevcUnprocessedRecorder"
+        private const val SAMPLE_RATE = 48_000
+    }
+}

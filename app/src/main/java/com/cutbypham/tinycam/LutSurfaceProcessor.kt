@@ -57,6 +57,16 @@ class LutSurfaceProcessor(
     private val rawTexMatrix = FloatArray(16)
     private val outputTexMatrix = FloatArray(16)
     private val outputSurfaces = LinkedHashMap<SurfaceOutput, EGLSurface>()
+    private var recordingSurface: Surface? = null
+    private var recordingEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var recordingWidth = 0
+    private var recordingHeight = 0
+    @Volatile
+    var lastInputWidth: Int = 1440
+        private set
+    @Volatile
+    var lastInputHeight: Int = 1080
+        private set
     private var inputSurfaceTexture: SurfaceTexture? = null
     private var inputSurface: Surface? = null
 
@@ -82,6 +92,8 @@ class LutSurfaceProcessor(
             return
         }
         val size = surfaceRequest.resolution
+        lastInputWidth = size.width
+        lastInputHeight = size.height
         val st = SurfaceTexture(cameraTexId).apply {
             setDefaultBufferSize(size.width, size.height)
             setOnFrameAvailableListener({ renderFrame() }, glHandler)
@@ -117,9 +129,42 @@ class LutSurfaceProcessor(
         }
     }
 
+    fun attachRecordingSurface(surface: Surface, width: Int, height: Int) {
+        glHandler.post {
+            detachRecordingSurfaceLocked()
+            val eglSurf = createWindowSurface(surface)
+            if (eglSurf !== EGL14.EGL_NO_SURFACE) {
+                recordingSurface = surface
+                recordingEglSurface = eglSurf
+                recordingWidth = width
+                recordingHeight = height
+            }
+        }
+    }
+
+    fun detachRecordingSurface() {
+        val latch = java.util.concurrent.CountDownLatch(1)
+        glHandler.post {
+            detachRecordingSurfaceLocked()
+            latch.countDown()
+        }
+        runCatching { latch.await(1, java.util.concurrent.TimeUnit.SECONDS) }
+    }
+
+    private fun detachRecordingSurfaceLocked() {
+        if (recordingEglSurface !== EGL14.EGL_NO_SURFACE && eglDisplay !== EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglDestroySurface(eglDisplay, recordingEglSurface)
+        }
+        recordingEglSurface = EGL14.EGL_NO_SURFACE
+        recordingSurface = null
+        recordingWidth = 0
+        recordingHeight = 0
+    }
+
     fun release() {
         if (!released.compareAndSet(false, true)) return
         glHandler.post {
+            detachRecordingSurfaceLocked()
             outputSurfaces.forEach { (so, eglSurf) ->
                 EGL14.eglDestroySurface(eglDisplay, eglSurf)
                 so.close()
@@ -274,6 +319,37 @@ class LutSurfaceProcessor(
             EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurf, timestampNs)
             EGL14.eglSwapBuffers(eglDisplay, eglSurf)
         }
+
+        // Also render the exact same LUT-graded frame into the H.265 encoder surface when recording
+        val recSurf = recordingEglSurface
+        if (recSurf !== EGL14.EGL_NO_SURFACE && recordingWidth > 0 && recordingHeight > 0) {
+            if (EGL14.eglMakeCurrent(eglDisplay, recSurf, recSurf, eglContext)) {
+                GLES30.glViewport(0, 0, recordingWidth, recordingHeight)
+                GLES30.glUseProgram(program)
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, cameraTexId)
+                GLES30.glUniform1i(uCameraTexLoc, 0)
+
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+                GLES30.glUniform1i(uLutTexLoc, 1)
+
+                GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, rawTexMatrix, 0)
+                GLES30.glUniform1f(uLutSizeLoc, lutSize)
+                GLES30.glUniform1f(uLutEnabledLoc, if (activeLut) 1f else 0f)
+
+                GLES30.glEnableVertexAttribArray(0)
+                GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quadVertices)
+                GLES30.glEnableVertexAttribArray(1)
+                GLES30.glVertexAttribPointer(1, 2, GLES30.GL_FLOAT, false, 0, quadTexCoords)
+                GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+                GLES30.glDisableVertexAttribArray(0)
+                GLES30.glDisableVertexAttribArray(1)
+
+                EGLExt.eglPresentationTimeANDROID(eglDisplay, recSurf, timestampNs)
+                EGL14.eglSwapBuffers(eglDisplay, recSurf)
+            }
+        }
     }
 
     private fun createWindowSurface(surface: Surface): EGLSurface {
@@ -316,7 +392,7 @@ class LutSurfaceProcessor(
     }
 
     fun createCameraEffect(): CameraEffect {
-        val targets = CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE or CameraEffect.IMAGE_CAPTURE
+        val targets = CameraEffect.PREVIEW or CameraEffect.IMAGE_CAPTURE
         return object : CameraEffect(
             targets,
             glExecutor,

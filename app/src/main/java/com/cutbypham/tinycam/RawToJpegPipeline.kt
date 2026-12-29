@@ -1,0 +1,214 @@
+package com.cutbypham.tinycam
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureResult
+import android.media.Image
+import android.os.Build
+import android.os.Process
+import android.provider.MediaStore
+import android.util.Log
+import java.nio.ByteOrder
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.max
+import kotlin.math.pow
+
+/**
+ * Background RAW_SENSOR -> Natural JPEG (q95) developer queue.
+ * Copies the raw Bayer buffer immediately on shutter so the camera stays responsive,
+ * then runs demosaic + white balance + AgX-style hyperbolic DRT + JPEG encode off the UI thread.
+ */
+class RawToJpegPipeline(
+    private val context: Context,
+    private val onQueueChanged: (pending: Int) -> Unit,
+    private val onSaved: (displayName: String) -> Unit
+) {
+    private val pendingCount = AtomicInteger(0)
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            r.run()
+        }, "TinyCam-RAW")
+    }
+
+    fun submit(
+        image: Image,
+        characteristics: CameraCharacteristics,
+        result: CaptureResult,
+        rotationDegrees: Int
+    ) {
+        val width = image.width
+        val height = image.height
+        val plane = image.planes[0]
+        val rowStride = plane.rowStride
+        val rawBytes = ByteArray(plane.buffer.remaining())
+        plane.buffer.rewind()
+        plane.buffer.get(rawBytes)
+        image.close()
+
+        val cfa = characteristics.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+            ?: CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+        val blackPattern = characteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+        val whiteLevel = (characteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
+        val bl = FloatArray(4) { i -> (blackPattern?.getOffsetForIndex(i % 2, i / 2) ?: 0).toFloat() }
+        val wb = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+        val wbR = wb?.red ?: 1.8f
+        val wbG = ((wb?.greenEven ?: 1.0f) + (wb?.greenOdd ?: 1.0f)) * 0.5f
+        val wbB = wb?.blue ?: 1.6f
+
+        val count = pendingCount.incrementAndGet()
+        onQueueChanged(count)
+
+        worker.execute {
+            try {
+                val name = developAndSave(rawBytes, width, height, rowStride, cfa, bl, whiteLevel, wbR, wbG, wbB, rotationDegrees)
+                if (name != null) onSaved(name)
+            } catch (t: Throwable) {
+                Log.e(TAG, "RAW develop failed", t)
+            } finally {
+                onQueueChanged(pendingCount.decrementAndGet())
+            }
+        }
+    }
+
+    fun shutdown() {
+        worker.shutdown()
+    }
+
+    private fun developAndSave(
+        rawBytes: ByteArray,
+        width: Int,
+        height: Int,
+        rowStride: Int,
+        cfa: Int,
+        blackLevel: FloatArray,
+        whiteLevel: Float,
+        wbR: Float,
+        wbG: Float,
+        wbB: Float,
+        rotationDegrees: Int
+    ): String? {
+        val shorts = ShortArray(width * height)
+        val bb = java.nio.ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (y in 0 until height) {
+            bb.position(y * rowStride)
+            val rowOff = y * width
+            for (x in 0 until width) {
+                shorts[rowOff + x] = bb.short
+            }
+        }
+
+        // Half-res 2x2 Bayer binning -> instant, clean, noise-free RGB (2304x1728 on 16MP)
+        val outW = width / 2
+        val outH = height / 2
+        val pixels = IntArray(outW * outH)
+
+        val rGain = wbR / wbG
+        val bGain = wbB / wbG
+        val invRange = 1f / max(1f, whiteLevel - blackLevel[0])
+        // Middle-grey hyperbolic DRT constants (contrast = 1.25, mid_grey = 0.18)
+        val contrast = 1.25
+        val k = 0.18.pow(contrast) * ((1.0 - 0.18) / 0.18)
+
+        for (oy in 0 until outH) {
+            val y = oy * 2
+            val r0 = y * width
+            val r1 = (y + 1) * width
+            val pRow = oy * outW
+            for (ox in 0 until outW) {
+                val x = ox * 2
+                val v00 = ((shorts[r0 + x].toInt() and 0xFFFF) - blackLevel[0]) * invRange
+                val v01 = ((shorts[r0 + x + 1].toInt() and 0xFFFF) - blackLevel[1]) * invRange
+                val v10 = ((shorts[r1 + x].toInt() and 0xFFFF) - blackLevel[2]) * invRange
+                val v11 = ((shorts[r1 + x + 1].toInt() and 0xFFFF) - blackLevel[3]) * invRange
+
+                var r: Float
+                var g: Float
+                var b: Float
+                when (cfa) {
+                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB -> {
+                        r = v00; g = (v01 + v10) * 0.5f; b = v11
+                    }
+                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR -> {
+                        b = v00; g = (v01 + v10) * 0.5f; r = v11
+                    }
+                    CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG -> {
+                        g = (v00 + v11) * 0.5f; r = v01; b = v10
+                    }
+                    else -> { // GBRG
+                        g = (v00 + v11) * 0.5f; b = v01; r = v10
+                    }
+                }
+
+                // White balance + subtle natural exposure boost for linear Bayer
+                r = max(0f, r * rGain * 1.45f)
+                g = max(0f, g * 1.45f)
+                b = max(0f, b * bGain * 1.45f)
+
+                // AgX-style soft inset (0.14) before hyperbolic tone scale
+                val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
+                val inset = 0.14f
+                r = max(0f, r * (1f - inset) + luma * inset)
+                g = max(0f, g * (1f - inset) + luma * inset)
+                b = max(0f, b * (1f - inset) + luma * inset)
+
+                // Hyperbolic tone scale
+                val rp = r.toDouble().pow(contrast)
+                val gp = g.toDouble().pow(contrast)
+                val bp = b.toDouble().pow(contrast)
+                var dr = (rp / (rp + k)).toFloat()
+                var dg = (gp / (gp + k)).toFloat()
+                var db = (bp / (bp + k)).toFloat()
+
+                // sRGB encode
+                dr = linToSrgb(dr.coerceIn(0f, 1f))
+                dg = linToSrgb(dg.coerceIn(0f, 1f))
+                db = linToSrgb(db.coerceIn(0f, 1f))
+
+                val ir = (dr * 255f + 0.5f).toInt().coerceIn(0, 255)
+                val ig = (dg * 255f + 0.5f).toInt().coerceIn(0, 255)
+                val ib = (db * 255f + 0.5f).toInt().coerceIn(0, 255)
+                pixels[pRow + ox] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
+            }
+        }
+
+        val rawBmp = Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
+        val finalBmp = if (rotationDegrees != 0) {
+            val m = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+            Bitmap.createBitmap(rawBmp, 0, 0, outW, outH, m, true).also { rawBmp.recycle() }
+        } else {
+            rawBmp
+        }
+
+        val name = "TC_RAW_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())}.jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TinyCam")
+            }
+        }
+        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        if (uri != null) {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            }
+        }
+        finalBmp.recycle()
+        return name
+    }
+
+    private fun linToSrgb(c: Float): Float {
+        return if (c <= 0.0031308f) c * 12.92f else (1.055f * c.toDouble().pow(1.0 / 2.4).toFloat() - 0.055f)
+    }
+
+    companion object {
+        private const val TAG = "RawToJpegPipeline"
+    }
+}
