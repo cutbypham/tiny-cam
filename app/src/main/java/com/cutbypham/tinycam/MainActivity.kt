@@ -67,6 +67,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var zoomSeek: SeekBar
     private lateinit var zoomBadge: TextView
     private lateinit var flashToggle: ImageView
+    private lateinit var focusToggle: TextView
+    private lateinit var focusBar: View
+    private lateinit var focusSeek: SeekBar
     private lateinit var wbToggle: TextView
     private lateinit var modeToggle: View
     private lateinit var modePhotoIcon: ImageView
@@ -100,6 +103,9 @@ class MainActivity : AppCompatActivity() {
     private var lockDaylightWb = false
     private var flashMode = FLASH_OFF
     private var hasFlash = false
+    private var isManualFocus = false
+    private var minFocusDistance = 0f
+    private var manualFocusDistance = 0f
     private var zoomRatio = 1.0f
     private var maxZoomRatio = 4.0f
     private var lastZoomHalfTick = 2
@@ -174,6 +180,28 @@ class MainActivity : AppCompatActivity() {
         zoomSeek = findViewById(R.id.zoomSeek)
         zoomBadge = findViewById(R.id.zoomBadge)
         flashToggle = findViewById(R.id.flashToggle)
+        focusToggle = findViewById(R.id.focusToggle)
+        focusBar = findViewById(R.id.focusBar)
+        focusSeek = findViewById(R.id.focusSeek)
+
+        focusToggle.setOnClickListener {
+            if (minFocusDistance <= 0f) return@setOnClickListener
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            isManualFocus = !isManualFocus
+            updateFocusUi()
+            updateRepeatingRequest()
+        }
+
+        focusSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
+                if (!fromUser || !isManualFocus) return
+                // 0 = infinity (0.0 diopters), 100 = closest macro (minFocusDistance diopters)
+                manualFocusDistance = minFocusDistance * (progress / 100f)
+                updateRepeatingRequest()
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar) = Unit
+        })
 
         zoomSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
@@ -531,11 +559,17 @@ class MainActivity : AppCompatActivity() {
         val chars = cameraManager.getCameraCharacteristics(cameraId)
         cameraCharacteristics = chars
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        minFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        isManualFocus = false
+        manualFocusDistance = 0f
         maxZoomRatio = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f)
             .coerceIn(1.0f, 6.0f)
         zoomRatio = 1.0f
         lastZoomHalfTick = 2
         runOnUiThread {
+            focusToggle.visibility = if (minFocusDistance > 0f) View.VISIBLE else View.GONE
+            focusSeek.progress = 0
+            updateFocusUi()
             zoomSeek.progress = 0
             zoomBadge.text = "1.0x"
         }
@@ -631,11 +665,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyCommonParams(builder: CaptureRequest.Builder) {
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        builder.set(
-            CaptureRequest.CONTROL_AF_MODE,
-            if (isVideoMode) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-            else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-        )
+        if (isManualFocus && minFocusDistance > 0f) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, manualFocusDistance.coerceIn(0f, minFocusDistance))
+        } else {
+            builder.set(
+                CaptureRequest.CONTROL_AF_MODE,
+                if (isVideoMode) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            )
+        }
         builder.set(
             CaptureRequest.CONTROL_AWB_MODE,
             if (lockDaylightWb) CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
@@ -700,6 +739,10 @@ class MainActivity : AppCompatActivity() {
             sy = normY
         }
 
+        if (isManualFocus) {
+            isManualFocus = false
+            runOnUiThread { updateFocusUi() }
+        }
         val cx = (sx * activeArray.width()).toInt()
         val cy = (sy * activeArray.height()).toInt()
         val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).toInt()
@@ -1007,7 +1050,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (desired == lastUiRotationDeg) return
         lastUiRotationDeg = desired
-        val views = listOf(flipButton, modePhotoIcon, modeVideoIcon, wbToggle, flashToggle, statusText)
+        val views = listOf(flipButton, modePhotoIcon, modeVideoIcon, wbToggle, focusToggle, flashToggle, statusText)
         for (v in views) {
             val cur = v.rotation
             val delta = ((desired - cur) % 360f + 540f) % 360f - 180f
@@ -1061,6 +1104,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun showZoomBadge(ratio: Float) {
         zoomBadge.text = String.format(Locale.US, "%.1fx", ratio)
+    }
+
+    private fun updateFocusUi() {
+        if (isManualFocus) {
+            focusToggle.text = "MF"
+            focusToggle.setTextColor(0xFF00FF66.toInt())
+            focusBar.visibility = View.VISIBLE
+        } else {
+            focusToggle.text = "AF"
+            focusToggle.setTextColor(0xFFFFFFFF.toInt())
+            focusBar.visibility = View.GONE
+        }
     }
 
     private fun updateFlashLabel() {
