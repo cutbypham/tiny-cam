@@ -218,9 +218,43 @@ class RawToJpegPipeline(
         val c00 = ccm[0]; val c01 = ccm[1]; val c02 = ccm[2]
         val c10 = ccm[3]; val c11 = ccm[4]; val c12 = ccm[5]
         val c20 = ccm[6]; val c21 = ccm[7]; val c22 = ccm[8]
-        val rScale = (wbR / wbG).coerceIn(0.8f, 3.0f) * evGain
+
+        // Detect bogus/uninitialized WB gains (common on MediaTek HAL during flash -> Matrix green!)
+        val rawRatioR = wbR / wbG
+        val rawRatioB = wbB / wbG
+        val finalRatioR: Float
+        val finalRatioB: Float
+        if (rawRatioR < 1.15f || rawRatioB < 1.15f) {
+            // Compute clean Grey-World WB directly from the Bayer plane
+            var sumR = 0.0; var sumG = 0.0; var sumB = 0.0; var cnt = 0
+            for (y in 0 until height - 1 step 16) {
+                val r0 = y * width; val r1 = (y + 1) * width
+                for (x in 0 until width - 1 step 16) {
+                    val v = floatArrayOf(lin[r0 + x], lin[r0 + x + 1], lin[r1 + x], lin[r1 + x + 1])
+                    val p = intArrayOf(p00, p01, p10, p11)
+                    for (kIdx in 0..3) {
+                        when (p[kIdx]) {
+                            0 -> sumR += v[kIdx]
+                            1 -> sumG += v[kIdx] * 0.5
+                            2 -> sumB += v[kIdx]
+                        }
+                    }
+                    cnt++
+                }
+            }
+            val avgR = (sumR / max(1, cnt)).toFloat().coerceAtLeast(1e-4f)
+            val avgG = (sumG / max(1, cnt)).toFloat().coerceAtLeast(1e-4f)
+            val avgB = (sumB / max(1, cnt)).toFloat().coerceAtLeast(1e-4f)
+            finalRatioR = (avgG / avgR).coerceIn(1.2f, 2.8f)
+            finalRatioB = (avgG / avgB).coerceIn(1.2f, 2.8f)
+            Log.w(TAG, "Flash/bogus WB detected ($rawRatioR, $rawRatioB); using Grey-World ($finalRatioR, $finalRatioB)")
+        } else {
+            finalRatioR = rawRatioR.coerceIn(0.8f, 3.0f)
+            finalRatioB = rawRatioB.coerceIn(0.8f, 3.0f)
+        }
+        val rScale = finalRatioR * evGain
         val gScale = evGain
-        val bScale = (wbB / wbG).coerceIn(0.8f, 3.0f) * evGain
+        val bScale = finalRatioB * evGain
         val inset = 0.12f
         val oneMinusInset = 1f - inset
         val sat = 1.12f
