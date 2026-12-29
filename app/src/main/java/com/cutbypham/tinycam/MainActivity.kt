@@ -537,10 +537,10 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // Native upright 3:4 portrait dimensions (e.g. 1920x2560) with rotation=0 when held upright
+        // Pick an HEVC dimension guaranteed supported by the device encoder (mt6781 caps height <= 2160)
         val isPortraitSensor = (sensorOrientation == 90 || sensorOrientation == 270)
-        val w = if (isPortraitSensor) minOf(streamSize.width, streamSize.height) else maxOf(streamSize.width, streamSize.height)
-        val h = if (isPortraitSensor) maxOf(streamSize.width, streamSize.height) else minOf(streamSize.width, streamSize.height)
+        val w = if (isPortraitSensor) 1440 else 1920
+        val h = if (isPortraitSensor) 1920 else 1440
         val videoHint = when (deviceOrientationDeg) {
             90 -> 90
             180 -> 180
@@ -552,7 +552,7 @@ class MainActivity : AppCompatActivity() {
             w,
             h,
             fps = 30,
-            bitrate = 45_000_000,
+            bitrate = 38_000_000,
             orientationHint = videoHint
         )
         try {

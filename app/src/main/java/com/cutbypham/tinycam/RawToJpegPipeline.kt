@@ -81,12 +81,23 @@ class RawToJpegPipeline(
         val wbG = ((wb?.greenEven ?: 1.0f) + (wb?.greenOdd ?: 1.0f)) * 0.5f
         val wbB = wb?.blue ?: 1.6f
 
+        // Read the sensor's camera->sRGB Color Correction Matrix when available
+        val ccm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        val ccmVals = FloatArray(9) { 0f }
+        if (ccm != null) {
+            for (row in 0..2) for (col in 0..2) {
+                ccmVals[row * 3 + col] = ccm.getElement(col, row).toFloat()
+            }
+        } else {
+            ccmVals[0] = 1f; ccmVals[4] = 1f; ccmVals[8] = 1f
+        }
+
         val stamp = "${System.currentTimeMillis()}"
         val rawFile = File(queueDir, "$stamp.raw")
         val metaFile = File(queueDir, "$stamp.meta")
         rawFile.writeBytes(rawBytes)
         metaFile.writeText(
-            listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees)
+            (listOf(width, height, rowStride, cfa, bl[0], bl[1], bl[2], bl[3], whiteLevel, wbR, wbG, wbB, rotationDegrees) + ccmVals.toList())
                 .joinToString(",")
         )
         enqueueJob(metaFile, rawFile)
@@ -102,6 +113,11 @@ class RawToJpegPipeline(
                 if (p.size >= 13 && rawFile.exists()) {
                     val rawBytes = rawFile.readBytes()
                     val bl = floatArrayOf(p[4].toFloat(), p[5].toFloat(), p[6].toFloat(), p[7].toFloat())
+                    val ccmVals = if (p.size >= 22) {
+                        FloatArray(9) { i -> p[13 + i].toFloat() }
+                    } else {
+                        floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+                    }
                     val name = developAndSave(
                         rawBytes,
                         p[0].toInt(),
@@ -113,7 +129,8 @@ class RawToJpegPipeline(
                         p[9].toFloat(),
                         p[10].toFloat(),
                         p[11].toFloat(),
-                        p[12].toInt()
+                        p[12].toInt(),
+                        ccmVals
                     )
                     if (name != null) onSaved(name)
                 }
@@ -142,7 +159,8 @@ class RawToJpegPipeline(
         wbR: Float,
         wbG: Float,
         wbB: Float,
-        rotationDegrees: Int
+        rotationDegrees: Int,
+        ccm: FloatArray
     ): String? {
         val shorts = ShortArray(width * height)
         val bb = java.nio.ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -162,8 +180,31 @@ class RawToJpegPipeline(
         val rGain = wbR / wbG
         val bGain = wbB / wbG
         val invRange = 1f / max(1f, whiteLevel - blackLevel[0])
-        // Middle-grey hyperbolic DRT constants (contrast = 1.25, mid_grey = 0.18)
-        val contrast = 1.25
+        // Auto-exposure pass: sample every 16th pixel to place scene median near 18% middle grey
+        val samples = FloatArray((outW / 8) * (outH / 8) + 1)
+        var sCount = 0
+        for (oy in 0 until outH step 8) {
+            val y = oy * 2
+            val r0 = y * width
+            val r1 = (y + 1) * width
+            for (ox in 0 until outW step 8) {
+                if (sCount >= samples.size) break
+                val x = ox * 2
+                val gAvg = (((shorts[r0 + x + 1].toInt() and 0xFFFF) - blackLevel[1]) +
+                    ((shorts[r1 + x].toInt() and 0xFFFF) - blackLevel[2])) * 0.5f * invRange
+                samples[sCount++] = max(0f, gAvg)
+            }
+        }
+        val evGain = if (sCount > 16) {
+            samples.sort(0, sCount)
+            val median = max(samples[sCount / 2], 0.015f)
+            (0.18f / median).coerceIn(1.5f, 10.0f)
+        } else {
+            3.2f
+        }
+
+        // Middle-grey hyperbolic DRT constants (contrast = 1.28, mid_grey = 0.18)
+        val contrast = 1.28
         val k = 0.18.pow(contrast) * ((1.0 - 0.18) / 0.18)
 
         for (oy in 0 until outH) {
@@ -196,14 +237,19 @@ class RawToJpegPipeline(
                     }
                 }
 
-                // White balance + subtle natural exposure boost for linear Bayer
-                r = max(0f, r * rGain * 1.45f)
-                g = max(0f, g * 1.45f)
-                b = max(0f, b * bGain * 1.45f)
+                // White balance + auto-calibrated linear exposure gain
+                val lr = max(0f, r * rGain * evGain)
+                val lg = max(0f, g * evGain)
+                val lb = max(0f, b * bGain * evGain)
 
-                // AgX-style soft inset (0.14) before hyperbolic tone scale
+                // Sensor -> sRGB Color Correction Matrix
+                r = max(0f, ccm[0] * lr + ccm[1] * lg + ccm[2] * lb)
+                g = max(0f, ccm[3] * lr + ccm[4] * lg + ccm[5] * lb)
+                b = max(0f, ccm[6] * lr + ccm[7] * lg + ccm[8] * lb)
+
+                // AgX-style soft inset (0.12) before hyperbolic tone scale
                 val luma = 0.2126f * r + 0.7152f * g + 0.0722f * b
-                val inset = 0.14f
+                val inset = 0.12f
                 r = max(0f, r * (1f - inset) + luma * inset)
                 g = max(0f, g * (1f - inset) + luma * inset)
                 b = max(0f, b * (1f - inset) + luma * inset)
@@ -215,6 +261,13 @@ class RawToJpegPipeline(
                 var dr = (rp / (rp + k)).toFloat()
                 var dg = (gp / (gp + k)).toFloat()
                 var db = (bp / (bp + k)).toFloat()
+
+                // Slight chroma restoration after inset
+                val dy = 0.2126f * dr + 0.7152f * dg + 0.0722f * db
+                val sat = 1.12f
+                dr = dy + (dr - dy) * sat
+                dg = dy + (dg - dy) * sat
+                db = dy + (db - dy) * sat
 
                 // sRGB encode
                 dr = linToSrgb(dr.coerceIn(0f, 1f))
