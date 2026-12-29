@@ -11,8 +11,8 @@ android {
         applicationId = "com.cutbypham.tinycam"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "0.4.6"
+        versionCode = 28
+        versionName = "0.4.7"
     }
 
     buildTypes {

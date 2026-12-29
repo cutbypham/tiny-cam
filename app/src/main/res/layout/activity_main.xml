@@ -10,6 +10,15 @@
         android:layout_height="wrap_content"
         android:layout_gravity="center" />
 
+    <View
+        android:id="@+id/shutterFlash"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:alpha="0"
+        android:background="#FFFFFF"
+        android:clickable="false"
+        android:focusable="false" />
+
     <TextView
         android:id="@+id/wbToggle"
         android:layout_width="wrap_content"

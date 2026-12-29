@@ -48,6 +48,7 @@ import kotlin.math.abs
 class MainActivity : AppCompatActivity() {
 
     private lateinit var previewSurface: SurfaceView
+    private lateinit var shutterFlash: View
     private lateinit var wbToggle: TextView
     private lateinit var modeToggle: TextView
     private lateinit var flipButton: ImageView
@@ -75,6 +76,18 @@ class MainActivity : AppCompatActivity() {
     private var orientationListener: OrientationEventListener? = null
     private var activeRecorder: HevcUnprocessedRecorder? = null
     private var rawPipeline: RawToJpegPipeline? = null
+    private val uiHandler = Handler(android.os.Looper.getMainLooper())
+    private var recordingStartMs = 0L
+    private val timerRunnable = object : Runnable {
+        override fun run() {
+            if (activeRecorder == null) return
+            val elapsedSec = ((System.currentTimeMillis() - recordingStartMs) / 1000L).toInt()
+            val mm = elapsedSec / 60
+            val ss = elapsedSec % 60
+            statusText.text = String.format(Locale.US, "● %02d:%02d", mm, ss)
+            uiHandler.postDelayed(this, 1000L)
+        }
+    }
     private var loadedLut: CubeLut? = null
     private var lutProcessor: LutSurfaceProcessor? = null
     private var lastCapturedUri: Uri? = null
@@ -102,6 +115,7 @@ class MainActivity : AppCompatActivity() {
 
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         previewSurface = findViewById(R.id.previewSurface)
+        shutterFlash = findViewById(R.id.shutterFlash)
         wbToggle = findViewById(R.id.wbToggle)
         modeToggle = findViewById(R.id.modeToggle)
         flipButton = findViewById(R.id.flipButton)
@@ -431,11 +445,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun playShutterFeedback() {
+        shutterButton.animate().cancel()
+        shutterButton.scaleX = 0.88f
+        shutterButton.scaleY = 0.88f
+        shutterButton.animate().scaleX(1f).scaleY(1f).setDuration(110).start()
+
+        shutterFlash.animate().cancel()
+        shutterFlash.alpha = 0.55f
+        shutterFlash.animate().alpha(0f).setDuration(120).start()
+    }
+
     private fun takePhoto() {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
         val reader = photoReader ?: return
         val handler = cameraHandler ?: return
+        playShutterFeedback()
 
         val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
             addTarget(reader.surface)
@@ -539,8 +565,11 @@ class MainActivity : AppCompatActivity() {
             }
             processor.attachRecordingSurface(encSurface, w, h)
             activeRecorder = recorder
-            statusText.text = "REC · ${w}x${h}"
+            recordingStartMs = System.currentTimeMillis()
+            statusText.text = "● 00:00"
             statusText.visibility = View.VISIBLE
+            uiHandler.removeCallbacks(timerRunnable)
+            uiHandler.postDelayed(timerRunnable, 1000L)
             updateShutterStyle(recording = true)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to start HEVC recorder", t)
@@ -551,6 +580,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopActiveRecording() {
         val existing = activeRecorder ?: return
+        uiHandler.removeCallbacks(timerRunnable)
         lutProcessor?.detachRecordingSurface()
         existing.stop()
         activeRecorder = null
