@@ -50,6 +50,8 @@ class LutSurfaceProcessor(
     private var uLutTexLoc = -1
     private var uLutSizeLoc = -1
     private var uLutEnabledLoc = -1
+    private var uPeakingEnabledLoc = -1
+    private var uTexelSizeLoc = -1
 
     private val rawTexMatrix = FloatArray(16)
     private var inputSurfaceTexture: SurfaceTexture? = null
@@ -222,6 +224,8 @@ class LutSurfaceProcessor(
         uLutTexLoc = GLES30.glGetUniformLocation(program, "uLutTex")
         uLutSizeLoc = GLES30.glGetUniformLocation(program, "uLutSize")
         uLutEnabledLoc = GLES30.glGetUniformLocation(program, "uLutEnabled")
+        uPeakingEnabledLoc = GLES30.glGetUniformLocation(program, "uPeakingEnabled")
+        uTexelSizeLoc = GLES30.glGetUniformLocation(program, "uTexelSize")
 
         val texIds = IntArray(2)
         GLES30.glGenTextures(2, texIds, 0)
@@ -276,8 +280,8 @@ class LutSurfaceProcessor(
         val activeLut = lut != null && lutEnabled
         val lutSize = (lut?.size ?: 2).toFloat()
 
-        drawTo(previewEglSurface, previewWidth, previewHeight, ts, activeLut, lutSize)
-        drawTo(recordingEglSurface, recordingWidth, recordingHeight, ts, activeLut, lutSize)
+        drawTo(previewEglSurface, previewWidth, previewHeight, ts, activeLut, lutSize, peaking = true)
+        drawTo(recordingEglSurface, recordingWidth, recordingHeight, ts, activeLut, lutSize, peaking = false)
     }
 
     private fun drawTo(
@@ -286,7 +290,8 @@ class LutSurfaceProcessor(
         h: Int,
         timestampNs: Long,
         activeLut: Boolean,
-        lutSize: Float
+        lutSize: Float,
+        peaking: Boolean
     ) {
         if (eglSurf === EGL14.EGL_NO_SURFACE || w <= 0 || h <= 0) return
         if (!EGL14.eglMakeCurrent(eglDisplay, eglSurf, eglSurf, eglContext)) {
@@ -306,6 +311,8 @@ class LutSurfaceProcessor(
         GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, rawTexMatrix, 0)
         GLES30.glUniform1f(uLutSizeLoc, lutSize)
         GLES30.glUniform1f(uLutEnabledLoc, if (activeLut) 1f else 0f)
+        GLES30.glUniform1f(uPeakingEnabledLoc, if (peaking) 1f else 0f)
+        GLES30.glUniform2f(uTexelSizeLoc, 1f / w.coerceAtLeast(1), 1f / h.coerceAtLeast(1))
 
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quadVertices)

@@ -471,14 +471,12 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         startCameraThread()
         orientationListener?.enable()
-        gridOverlay.start()
         requestPermissionsAndOpen()
         qrScanner?.start()
     }
 
     override fun onPause() {
         qrScanner?.stop()
-        gridOverlay.stop()
         orientationListener?.disable()
         stopActiveRecording()
         closeCamera()

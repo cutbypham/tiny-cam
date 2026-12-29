@@ -28,6 +28,8 @@ uniform samplerExternalOES uCameraTex;
 uniform sampler3D uLutTex;
 uniform float uLutSize;
 uniform float uLutEnabled;
+uniform float uPeakingEnabled;
+uniform vec2 uTexelSize;
 
 vec3 sampleLutTetrahedral(vec3 color) {
     vec3 c = clamp(color, 0.0, 1.0);
@@ -77,6 +79,17 @@ vec3 sampleLutTetrahedral(vec3 color) {
 void main() {
     vec4 src = texture(uCameraTex, vTexCoord);
     vec3 outColor = (uLutEnabled > 0.5) ? sampleLutTetrahedral(src.rgb) : src.rgb;
+    if (uPeakingEnabled > 0.5) {
+        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+        float lL = dot(texture(uCameraTex, vTexCoord + vec2(-uTexelSize.x, 0.0)).rgb, luma);
+        float lR = dot(texture(uCameraTex, vTexCoord + vec2( uTexelSize.x, 0.0)).rgb, luma);
+        float lU = dot(texture(uCameraTex, vTexCoord + vec2(0.0, -uTexelSize.y)).rgb, luma);
+        float lD = dot(texture(uCameraTex, vTexCoord + vec2(0.0,  uTexelSize.y)).rgb, luma);
+        float edge = abs(lR - lL) + abs(lD - lU);
+        if (edge > 0.22) {
+            outColor = mix(outColor, vec3(0.0, 1.0, 0.40), smoothstep(0.22, 0.42, edge));
+        }
+    }
     fragColor = vec4(outColor, 1.0);
 }
 """
