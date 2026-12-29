@@ -27,6 +27,7 @@ class RawGpuDeveloper {
     private var eglConfig: EGLConfig? = null
     private var pbuffer: EGLSurface = EGL14.EGL_NO_SURFACE
     private var program = 0
+    private var chromaProgram = 0
     private var initialized = false
 
     private val quadVerts: FloatBuffer = ByteBuffer.allocateDirect(QUAD.size * 4)
@@ -65,11 +66,12 @@ class RawGpuDeveloper {
         }
         uploadBuf.flip()
 
-        // Create input R16UI Bayer texture
-        val texIds = IntArray(2)
-        GLES30.glGenTextures(2, texIds, 0)
+        // Create input R16UI Bayer texture + temp RGBA8 + final RGBA8
+        val texIds = IntArray(3)
+        GLES30.glGenTextures(3, texIds, 0)
         val rawTex = texIds[0]
-        val outTex = texIds[1]
+        val tempTex = texIds[1]
+        val outTex = texIds[2]
 
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex)
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
@@ -83,7 +85,19 @@ class RawGpuDeveloper {
             GLES30.GL_RED_INTEGER, GLES30.GL_UNSIGNED_SHORT, uploadBuf
         )
 
-        // Create output RGBA8 texture + FBO at final upright size
+        // Intermediate RGBA8 texture (demosaic + DRT output)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+            outW, outH, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+
+        // Final RGBA8 texture (chroma-only denoised output)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, outTex)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
@@ -97,7 +111,7 @@ class RawGpuDeveloper {
         GLES30.glGenFramebuffers(1, fbos, 0)
         val fbo = fbos[0]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
-        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, outTex, 0)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tempTex, 0)
 
         val fboStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
         if (fboStatus != GLES30.GL_FRAMEBUFFER_COMPLETE) {
@@ -106,7 +120,7 @@ class RawGpuDeveloper {
             return null
         }
 
-        // Draw Malvar-He-Cutler demosaic + DRT pass
+        // Pass 1: Malvar-He-Cutler demosaic + WB + CCM + AgX inset + hyperbolic DRT + sRGB + fused rotate
         GLES30.glViewport(0, 0, outW, outH)
         GLES30.glUseProgram(program)
 
@@ -123,7 +137,6 @@ class RawGpuDeveloper {
         )
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uInvRange"), 1f / (whiteLevel - blackLevel[0]).coerceAtLeast(1f))
         GLES30.glUniform3f(GLES30.glGetUniformLocation(program, "uWbScale"), rScale, gScale, bScale)
-        // Column-major 3x3 for GLSL mat3
         val glCcm = floatArrayOf(
             ccm[0], ccm[3], ccm[6],
             ccm[1], ccm[4], ccm[7],
@@ -133,6 +146,15 @@ class RawGpuDeveloper {
 
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quadVerts)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        // Pass 2: Edge-aware chroma-only YCbCr denoise (keeps Y luminance 100% razor sharp!)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, outTex, 0)
+        GLES30.glUseProgram(chromaProgram)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(chromaProgram, "uTex"), 0)
+        GLES30.glUniform2i(GLES30.glGetUniformLocation(chromaProgram, "uSize"), outW, outH)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glDisableVertexAttribArray(0)
         GLES30.glFinish()
@@ -155,6 +177,7 @@ class RawGpuDeveloper {
         initialized = false
         runCatching {
             if (program != 0) GLES30.glDeleteProgram(program)
+            if (chromaProgram != 0) GLES30.glDeleteProgram(chromaProgram)
             if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                 if (pbuffer !== EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, pbuffer)
@@ -166,12 +189,13 @@ class RawGpuDeveloper {
         eglContext = EGL14.EGL_NO_CONTEXT
         pbuffer = EGL14.EGL_NO_SURFACE
         program = 0
+        chromaProgram = 0
     }
 
     private fun cleanupPass(fbo: Int, texIds: IntArray) {
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
-        GLES30.glDeleteTextures(2, texIds, 0)
+        GLES30.glDeleteTextures(texIds.size, texIds, 0)
     }
 
     private fun ensureInit(): Boolean {
@@ -195,6 +219,7 @@ class RawGpuDeveloper {
             pbuffer = EGL14.eglCreatePbufferSurface(eglDisplay, eglConfig, intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
             EGL14.eglMakeCurrent(eglDisplay, pbuffer, pbuffer, eglContext)
             program = linkProgram(VS, FS)
+            chromaProgram = linkProgram(VS, FS_CHROMA_DENOISE)
             initialized = true
             true
         } catch (t: Throwable) {
@@ -346,6 +371,55 @@ void main() {
     disp = clamp(mix(vec3(dy), disp, 1.12), 0.0, 1.0);
 
     fragColor = vec4(linToSrgb(disp), 1.0);
+}
+"""
+
+        // Edge-aware chroma-only YCbCr bilateral denoise: removes purple/green Bayer confetti
+        // while keeping Y (luminance detail & fine edges) 100% untouched for natural monochrome grain.
+        private const val FS_CHROMA_DENOISE = """#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform ivec2 uSize;
+out vec4 fragColor;
+
+vec3 rgbToYcbcr(vec3 c) {
+    float y  =  0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    float cb = (c.b - y) / 1.8556;
+    float cr = (c.r - y) / 1.5748;
+    return vec3(y, cb, cr);
+}
+
+vec3 ycbcrToRgb(vec3 ycc) {
+    float r = ycc.x + 1.5748 * ycc.z;
+    float b = ycc.x + 1.8556 * ycc.y;
+    float g = (ycc.x - 0.2126 * r - 0.0722 * b) / 0.7152;
+    return vec3(r, g, b);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec3 center = texelFetch(uTex, p, 0).rgb;
+    vec3 cYcc = rgbToYcbcr(center);
+
+    float wSum = 1.0;
+    vec2 ccSum = cYcc.yz;
+
+    // 5x5 sparse bilateral tap (step 2 covers a clean 9x9 area with just 24 taps!)
+    for (int dy = -2; dy <= 2; dy++) {
+        for (int dx = -2; dx <= 2; dx++) {
+            if (dx == 0 && dy == 0) continue;
+            ivec2 q = clamp(p + ivec2(dx * 2, dy * 2), ivec2(0), uSize - ivec2(1));
+            vec3 nYcc = rgbToYcbcr(texelFetch(uTex, q, 0).rgb);
+            float dY = nYcc.x - cYcc.x;
+            float w = exp(-(dY * dY) / 0.012);
+            ccSum += nYcc.yz * w;
+            wSum += w;
+        }
+    }
+
+    vec2 cleanChroma = ccSum / wSum;
+    vec3 outRgb = clamp(ycbcrToRgb(vec3(cYcc.x, cleanChroma)), 0.0, 1.0);
+    fragColor = vec4(outRgb, 1.0);
 }
 """
     }

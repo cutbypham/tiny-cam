@@ -64,6 +64,8 @@ class MainActivity : AppCompatActivity() {
     private var cameraHandler: Handler? = null
 
     private var cameraDevice: CameraDevice? = null
+    @Volatile
+    private var isOpeningCamera = false
     private var captureSession: CameraCaptureSession? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
     private var cameraCharacteristics: CameraCharacteristics? = null
@@ -318,9 +320,10 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("MissingPermission")
     private fun openCameraIfReady() {
-        if (cameraDevice != null) return
+        if (cameraDevice != null || isOpeningCamera) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         val handler = cameraHandler ?: return
+        isOpeningCamera = true
 
         val cameraId = findCameraId(activeLensFacing) ?: return
         val chars = cameraManager.getCameraCharacteristics(cameraId)
@@ -364,16 +367,19 @@ class MainActivity : AppCompatActivity() {
 
         cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
             override fun onOpened(device: CameraDevice) {
+                isOpeningCamera = false
                 cameraDevice = device
                 createCaptureSession(device)
             }
 
             override fun onDisconnected(device: CameraDevice) {
+                isOpeningCamera = false
                 device.close()
                 if (cameraDevice === device) cameraDevice = null
             }
 
             override fun onError(device: CameraDevice, error: Int) {
+                isOpeningCamera = false
                 Log.e(TAG, "CameraDevice error: $error")
                 device.close()
                 if (cameraDevice === device) cameraDevice = null
@@ -686,6 +692,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun closeCamera() {
+        isOpeningCamera = false
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }
