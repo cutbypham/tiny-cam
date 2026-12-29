@@ -33,7 +33,7 @@ class RawToJpegPipeline(
     private val pendingCount = AtomicInteger(0)
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
             r.run()
         }, "TinyCam-RAW")
     }
@@ -160,16 +160,16 @@ class RawToJpegPipeline(
         ccm: FloatArray
     ): String? {
         val invRange = 1f / max(1f, whiteLevel - blackLevel[0])
-        val bb = java.nio.ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN)
 
-        // Single linearized float plane (avoids repeated Short->Float & black-level subtraction)
+        // Fast direct byte read (avoids 16M ByteBuffer.short bounds-checked calls)
         val lin = FloatArray(width * height)
         for (y in 0 until height) {
-            bb.position(y * rowStride)
+            val bRow = y * rowStride
             val blRow = (y and 1) * 2
             val rowOff = y * width
             for (x in 0 until width) {
-                val raw = (bb.short.toInt() and 0xFFFF).toFloat()
+                val bi = bRow + (x shl 1)
+                val raw = ((rawBytes[bi].toInt() and 0xFF) or ((rawBytes[bi + 1].toInt() and 0xFF) shl 8)).toFloat()
                 val v = (raw - blackLevel[blRow + (x and 1)]) * invRange
                 lin[rowOff + x] = if (v > 0f) v else 0f
             }
@@ -259,7 +259,11 @@ class RawToJpegPipeline(
         val oneMinusInset = 1f - inset
         val sat = 1.12f
 
-        val pixels = IntArray(width * height)
+        // Rotate directly into the destination pixel array (avoids a second 64 MB Bitmap copy)
+        val rot = ((rotationDegrees % 360) + 360) % 360
+        val outW = if (rot == 90 || rot == 270) height else width
+        val outH = if (rot == 90 || rot == 270) width else height
+        val pixels = IntArray(outW * outH)
         for (y in 0 until height) {
             val yUp = if (y > 0) y - 1 else y + 1
             val yDn = if (y < height - 1) y + 1 else y - 1
@@ -327,17 +331,19 @@ class RawToJpegPipeline(
                 val ir = (dr * 255f + 0.5f).toInt().coerceIn(0, 255)
                 val ig = (dg * 255f + 0.5f).toInt().coerceIn(0, 255)
                 val ib = (db * 255f + 0.5f).toInt().coerceIn(0, 255)
-                pixels[idx] = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
+                val argb = (0xFF shl 24) or (ir shl 16) or (ig shl 8) or ib
+
+                val dstIdx = when (rot) {
+                    90 -> x * outW + (height - 1 - y)
+                    180 -> (height - 1 - y) * outW + (width - 1 - x)
+                    270 -> (width - 1 - x) * outW + y
+                    else -> idx
+                }
+                pixels[dstIdx] = argb
             }
         }
 
-        val rawBmp = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
-        val finalBmp = if (rotationDegrees != 0) {
-            val m = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
-            Bitmap.createBitmap(rawBmp, 0, 0, width, height, m, true).also { rawBmp.recycle() }
-        } else {
-            rawBmp
-        }
+        val finalBmp = Bitmap.createBitmap(pixels, outW, outH, Bitmap.Config.ARGB_8888)
 
         val name = "TC_RAW_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())}.jpg"
         val values = ContentValues().apply {
