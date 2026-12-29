@@ -3,6 +3,9 @@
     <string name="app_name">TinyCam</string>
     <string name="wb_auto">AWB</string>
     <string name="wb_daylight">5600K</string>
+    <string name="flash_off">FLASH OFF</string>
+    <string name="flash_on">FLASH ON</string>
+    <string name="flash_torch">TORCH</string>
     <string name="mode_photo">PHOTO</string>
     <string name="mode_video">VIDEO</string>
     <string name="flip">FLIP</string>

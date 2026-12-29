@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var previewSurface: SurfaceView
     private lateinit var shutterFlash: View
+    private lateinit var flashToggle: TextView
     private lateinit var wbToggle: TextView
     private lateinit var modeToggle: TextView
     private lateinit var flipButton: ImageView
@@ -73,6 +74,8 @@ class MainActivity : AppCompatActivity() {
 
     private var isVideoMode = false
     private var lockDaylightWb = false
+    private var flashMode = FLASH_OFF
+    private var hasFlash = false
     private var deviceOrientationDeg = 0
     private var orientationListener: OrientationEventListener? = null
     private var activeRecorder: HevcUnprocessedRecorder? = null
@@ -117,7 +120,15 @@ class MainActivity : AppCompatActivity() {
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         previewSurface = findViewById(R.id.previewSurface)
         shutterFlash = findViewById(R.id.shutterFlash)
+        flashToggle = findViewById(R.id.flashToggle)
         wbToggle = findViewById(R.id.wbToggle)
+
+        flashToggle.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            flashMode = (flashMode + 1) % 3
+            updateFlashLabel()
+            updateRepeatingRequest()
+        }
         modeToggle = findViewById(R.id.modeToggle)
         flipButton = findViewById(R.id.flipButton)
         shutterButton = findViewById(R.id.shutterButton)
@@ -302,6 +313,12 @@ class MainActivity : AppCompatActivity() {
         val chars = cameraManager.getCameraCharacteristics(cameraId)
         cameraCharacteristics = chars
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        runOnUiThread {
+            flashToggle.visibility = if (hasFlash) View.VISIBLE else View.GONE
+            if (!hasFlash) flashMode = FLASH_OFF
+            updateFlashLabel()
+        }
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
         val stSizes = map.getOutputSizes(SurfaceTexture::class.java) ?: return
@@ -398,6 +415,14 @@ class MainActivity : AppCompatActivity() {
         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
 
+        if (hasFlash && flashMode == FLASH_TORCH) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+        }
+
         val chars = cameraCharacteristics ?: return
         val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
         val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
@@ -477,6 +502,10 @@ class MainActivity : AppCompatActivity() {
         val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
             addTarget(reader.surface)
             applyCommonParams(this)
+            if (hasFlash && flashMode == FLASH_ON) {
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+                set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE)
+            }
             if (!usingRawCapture) {
                 set(CaptureRequest.JPEG_QUALITY, 95.toByte())
                 set(CaptureRequest.JPEG_ORIENTATION, computeJpegRotation())
@@ -643,6 +672,15 @@ class MainActivity : AppCompatActivity() {
         return (sensorOrientation + deviceOrientationDeg * sign + 360) % 360
     }
 
+    private fun updateFlashLabel() {
+        val label = when (flashMode) {
+            FLASH_ON -> R.string.flash_on
+            FLASH_TORCH -> R.string.flash_torch
+            else -> R.string.flash_off
+        }
+        flashToggle.setText(label)
+    }
+
     private fun updateShutterStyle(recording: Boolean = activeRecorder != null) {
         val resId = when {
             recording -> R.drawable.shutter_video_recording
@@ -657,6 +695,8 @@ class MainActivity : AppCompatActivity() {
         private const val NAME_FMT = "yyyyMMdd_HHmmss"
         private const val PREFS_NAME = "tinycam_prefs"
         private const val KEY_LOCK_DAYLIGHT_WB = "lock_daylight_wb"
-        private const val TINY_PHOTOS_PKG = "com.cutbypham.tinyphotos"
+        private const val FLASH_OFF = 0
+        private const val FLASH_ON = 1
+        private const val FLASH_TORCH = 2
     }
 }
