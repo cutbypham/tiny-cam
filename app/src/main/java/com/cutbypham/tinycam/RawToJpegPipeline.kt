@@ -180,6 +180,7 @@ class RawToJpegPipeline(
         val gSamples = FloatArray((width / 16) * (height / 16) + 1)
         var sCount = 0
         var sumR = 0.0; var sumG = 0.0; var sumB = 0.0; var colorCount = 0
+        val blIsZero = blackLevel.all { it <= 0f }
 
         for (y in 0 until height - 1 step 16) {
             val r0 = y * rowStride
@@ -205,12 +206,22 @@ class RawToJpegPipeline(
             }
         }
 
+        // If HAL reports both static & dynamic black level as 0 (e.g. Samsung S8 SCV36),
+        // estimate the hidden black pedestal from the darkest 0.5% of green pixels so shadows aren't milky grey.
+        val effectiveBl = blackLevel.clone()
+        var estBlackNorm = 0f
         val evGain = if (sCount > 16) {
             gSamples.sort(0, sCount)
-            val median = max(gSamples[sCount / 2], 0.015f)
+            val p005 = gSamples[(sCount / 200).coerceAtLeast(0)]
+            if (blIsZero) {
+                estBlackNorm = p005.coerceIn(0f, 0.06f)
+                val blCounts = estBlackNorm * whiteLevel
+                for (i in 0..3) effectiveBl[i] = blCounts
+            }
+            val median = max(gSamples[sCount / 2] - estBlackNorm, 0.015f)
             val p01 = gSamples[(sCount / 100).coerceAtLeast(0)]
             val gain = (0.18f / median).coerceIn(1.0f, 10.0f)
-            Log.i(TAG, "RAW stats: p01=$p01 p50=$median evGain=$gain")
+            Log.i(TAG, "RAW stats: p005=$p005 p01=$p01 p50=$median estBl=${effectiveBl[0]} evGain=$gain")
             gain
         } else {
             3.2f
@@ -239,7 +250,7 @@ class RawToJpegPipeline(
             height = height,
             rowStride = rowStride,
             cfa = cfa,
-            blackLevel = blackLevel,
+            blackLevel = effectiveBl,
             whiteLevel = whiteLevel,
             rScale = ratioR * evGain,
             gScale = evGain,
