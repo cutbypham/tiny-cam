@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Log
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.widget.TextView
 import android.widget.Toast
@@ -83,12 +84,14 @@ class MainActivity : AppCompatActivity() {
 
         modeToggle.setOnClickListener {
             if (activeRecording != null) return@setOnClickListener
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             isVideoMode = !isVideoMode
             modeToggle.setText(if (isVideoMode) R.string.mode_video else R.string.mode_photo)
         }
 
         flipButton.setOnClickListener {
             if (activeRecording != null) return@setOnClickListener
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             lensFacing = if (lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraSelector.LENS_FACING_FRONT
             } else {
@@ -98,6 +101,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         shutterButton.setOnClickListener {
+            val feedback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                HapticFeedbackConstants.CONFIRM
+            } else {
+                HapticFeedbackConstants.VIRTUAL_KEY
+            }
+            it.performHapticFeedback(feedback)
             if (isVideoMode) toggleVideo() else takePhoto()
         }
 
