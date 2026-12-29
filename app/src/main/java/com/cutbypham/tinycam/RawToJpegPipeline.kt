@@ -43,14 +43,16 @@ class RawToJpegPipeline(
     }
 
     fun resumePending() {
-        val metaFiles = queueDir.listFiles { f -> f.extension == "meta" } ?: return
-        for (meta in metaFiles.sortedBy { it.name }) {
-            val rawFile = File(queueDir, "${meta.nameWithoutExtension}.raw")
-            if (!rawFile.exists()) {
-                meta.delete()
-                continue
+        worker.execute {
+            val metaFiles = queueDir.listFiles { f -> f.extension == "meta" } ?: return@execute
+            for (meta in metaFiles.sortedBy { it.name }) {
+                val rawFile = File(queueDir, "${meta.nameWithoutExtension}.raw")
+                if (!rawFile.exists()) {
+                    meta.delete()
+                    continue
+                }
+                enqueueJob(meta, rawFile)
             }
-            enqueueJob(meta, rawFile)
         }
     }
 
