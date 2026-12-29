@@ -124,10 +124,8 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             },
-            onSaved = { name ->
-                runOnUiThread {
-                    Toast.makeText(this, "Saved $name", Toast.LENGTH_SHORT).show()
-                }
+            onSaved = { _ ->
+                // Silent save: gallery thumbnail + haptic tick already confirm capture.
             }
         ).also { it.resumePending() }
 
@@ -327,7 +325,6 @@ class MainActivity : AppCompatActivity() {
                         lastCapturedMime = "image/jpeg"
                         galleryButton.setImageURI(uri)
                     }
-                    Toast.makeText(this@MainActivity, "Saved $name", Toast.LENGTH_SHORT).show()
                 }
 
                 override fun onError(exception: ImageCaptureException) {
@@ -343,11 +340,10 @@ class MainActivity : AppCompatActivity() {
         val existing = activeRecorder
         if (existing != null) {
             processor.detachRecordingSurface()
-            val savedName = existing.stop()
+            existing.stop()
             activeRecorder = null
             statusText.visibility = View.GONE
             updateShutterStyle(recording = false)
-            Toast.makeText(this, "Saved $savedName", Toast.LENGTH_SHORT).show()
             return
         }
 
