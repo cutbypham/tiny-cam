@@ -527,7 +527,7 @@ class MainActivity : AppCompatActivity() {
             w,
             h,
             fps = 30,
-            bitrate = 38_000_000,
+            bitrate = 60_000_000,
             orientationHint = videoHint
         )
         try {
