@@ -445,9 +445,11 @@ class MainActivity : AppCompatActivity() {
             val wasScaling = scaleDetector.isInProgress
             scaleDetector.onTouchEvent(event)
             if (!wasScaling && !scaleDetector.isInProgress && event.actionMasked == android.view.MotionEvent.ACTION_UP && event.pointerCount == 1) {
-                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                showFocusRing(event.x, event.y)
-                triggerTapToFocus(event.x / v.width.coerceAtLeast(1), event.y / v.height.coerceAtLeast(1))
+                if (!isManualFocus) {
+                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    showFocusRing(event.x, event.y)
+                    triggerTapToFocus(event.x / v.width.coerceAtLeast(1), event.y / v.height.coerceAtLeast(1))
+                }
             }
             true
         }
@@ -739,10 +741,7 @@ class MainActivity : AppCompatActivity() {
             sy = normY
         }
 
-        if (isManualFocus) {
-            isManualFocus = false
-            runOnUiThread { updateFocusUi() }
-        }
+        if (isManualFocus) return
         val cx = (sx * activeArray.width()).toInt()
         val cy = (sy * activeArray.height()).toInt()
         val half = (minOf(activeArray.width(), activeArray.height()) * 0.08f).toInt()
