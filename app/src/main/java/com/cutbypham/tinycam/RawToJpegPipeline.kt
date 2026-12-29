@@ -218,9 +218,9 @@ class RawToJpegPipeline(
         val c00 = ccm[0]; val c01 = ccm[1]; val c02 = ccm[2]
         val c10 = ccm[3]; val c11 = ccm[4]; val c12 = ccm[5]
         val c20 = ccm[6]; val c21 = ccm[7]; val c22 = ccm[8]
-        val rScale = (wbR / wbG) * evGain
+        val rScale = (wbR / wbG).coerceIn(0.8f, 3.0f) * evGain
         val gScale = evGain
-        val bScale = (wbB / wbG) * evGain
+        val bScale = (wbB / wbG).coerceIn(0.8f, 3.0f) * evGain
         val inset = 0.12f
         val oneMinusInset = 1f - inset
         val sat = 1.12f

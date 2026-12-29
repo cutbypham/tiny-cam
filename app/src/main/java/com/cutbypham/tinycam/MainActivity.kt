@@ -499,12 +499,54 @@ class MainActivity : AppCompatActivity() {
         val handler = cameraHandler ?: return
         playShutterFeedback()
 
+        if (hasFlash && flashMode == FLASH_ON) {
+            // Run AE/AWB precapture so the camera meters the real flash before snapping (fixes pink/magenta tint).
+            val preBuilder = previewRequestBuilder ?: return
+            preBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
+            preBuilder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+            preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            session.capture(preBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
+                private var fired = false
+                private fun fireOnce() {
+                    if (fired) return
+                    fired = true
+                    preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+                    executeStillCapture(device, session, reader, handler, withFlash = true)
+                    updateRepeatingRequest()
+                }
+                override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
+                    val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                    if (aeState == null ||
+                        aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                        aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
+                        aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+                    ) {
+                        fireOnce()
+                    }
+                }
+                override fun onCaptureSequenceCompleted(s: CameraCaptureSession, id: Int, fn: Long) {
+                    fireOnce()
+                }
+            }, handler)
+            return
+        }
+
+        executeStillCapture(device, session, reader, handler, withFlash = false)
+    }
+
+    private fun executeStillCapture(
+        device: CameraDevice,
+        session: CameraCaptureSession,
+        reader: ImageReader,
+        handler: Handler,
+        withFlash: Boolean
+    ) {
         val captureBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
             addTarget(reader.surface)
             applyCommonParams(this)
-            if (hasFlash && flashMode == FLASH_ON) {
+            if (withFlash) {
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
-                set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE)
+                set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
             }
             if (!usingRawCapture) {
                 set(CaptureRequest.JPEG_QUALITY, 95.toByte())
