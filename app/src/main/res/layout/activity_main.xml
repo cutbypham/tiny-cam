@@ -34,6 +34,31 @@
             android:background="@drawable/bg_rec_border"
             android:clickable="false"
             android:focusable="false" />
+
+        <View
+            android:id="@+id/focusRing"
+            android:layout_width="64dp"
+            android:layout_height="64dp"
+            android:alpha="0"
+            android:background="@drawable/bg_focus_ring"
+            android:clickable="false"
+            android:focusable="false" />
+
+        <TextView
+            android:id="@+id/zoomBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|center_horizontal"
+            android:layout_marginBottom="14dp"
+            android:alpha="0"
+            android:background="@drawable/bg_mode_pill"
+            android:clickable="false"
+            android:focusable="false"
+            android:paddingHorizontal="12dp"
+            android:paddingVertical="4dp"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
     </FrameLayout>
 
     <LinearLayout
@@ -47,18 +72,16 @@
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
-        <TextView
+        <ImageView
             android:id="@+id/flashToggle"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginEnd="20dp"
-            android:background="#88000000"
-            android:paddingHorizontal="12dp"
-            android:paddingVertical="6dp"
-            android:text="@string/flash_off"
-            android:textColor="#FFFFFF"
-            android:textSize="12sp"
-            android:textStyle="bold" />
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_marginEnd="14dp"
+            android:background="@drawable/bg_gallery_thumb"
+            android:contentDescription="@string/flash_off"
+            android:padding="8dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_flash_off" />
 
         <TextView
             android:id="@+id/wbToggle"

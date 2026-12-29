@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
 import android.graphics.Outline
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -34,6 +35,7 @@ import android.util.Size
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.OrientationEventListener
+import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -59,7 +61,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewSurface: SurfaceView
     private lateinit var shutterFlash: View
     private lateinit var recBorder: View
-    private lateinit var flashToggle: TextView
+    private lateinit var focusRing: View
+    private lateinit var zoomBadge: TextView
+    private lateinit var flashToggle: ImageView
     private lateinit var wbToggle: TextView
     private lateinit var modeToggle: View
     private lateinit var modePhotoIcon: ImageView
@@ -93,6 +97,17 @@ class MainActivity : AppCompatActivity() {
     private var lockDaylightWb = false
     private var flashMode = FLASH_OFF
     private var hasFlash = false
+    private var zoomRatio = 1.0f
+    private var maxZoomRatio = 4.0f
+    private lateinit var scaleDetector: ScaleGestureDetector
+    private val hideZoomBadgeRunnable = Runnable {
+        zoomBadge.animate().cancel()
+        zoomBadge.animate().alpha(0f).setDuration(220).start()
+    }
+    private val hideFocusRingRunnable = Runnable {
+        focusRing.animate().cancel()
+        focusRing.animate().alpha(0f).setDuration(220).start()
+    }
     private var deviceOrientationDeg = 0
     private var lastUiRotationDeg = 0f
     private var orientationListener: OrientationEventListener? = null
@@ -154,6 +169,8 @@ class MainActivity : AppCompatActivity() {
         previewSurface = findViewById(R.id.previewSurface)
         shutterFlash = findViewById(R.id.shutterFlash)
         recBorder = findViewById(R.id.recBorder)
+        focusRing = findViewById(R.id.focusRing)
+        zoomBadge = findViewById(R.id.zoomBadge)
         flashToggle = findViewById(R.id.flashToggle)
         wbToggle = findViewById(R.id.wbToggle)
 
@@ -194,7 +211,9 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     activeQrText = text
                     if (text != null && !isVideoMode && activeRecorder == null) {
-                        qrPill.text = text
+                        val isUrl = text.startsWith("http://", ignoreCase = true) ||
+                            text.startsWith("https://", ignoreCase = true)
+                        qrPill.text = if (isUrl) "↗ $text" else "⧉ $text"
                         if (qrPill.visibility != View.VISIBLE) {
                             qrPill.visibility = View.VISIBLE
                             val haptic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -351,9 +370,24 @@ class MainActivity : AppCompatActivity() {
             if (isVideoMode) toggleVideo() else takePhoto()
         }
 
+        scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val next = (zoomRatio * detector.scaleFactor).coerceIn(1.0f, maxZoomRatio)
+                if (abs(next - zoomRatio) > 0.005f) {
+                    zoomRatio = next
+                    showZoomBadge(next)
+                    updateRepeatingRequest()
+                }
+                return true
+            }
+        })
+
         previewSurface.setOnTouchListener { v, event ->
-            if (event.action == android.view.MotionEvent.ACTION_UP) {
+            val wasScaling = scaleDetector.isInProgress
+            scaleDetector.onTouchEvent(event)
+            if (!wasScaling && !scaleDetector.isInProgress && event.actionMasked == android.view.MotionEvent.ACTION_UP && event.pointerCount == 1) {
                 v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                showFocusRing(event.x, event.y)
                 triggerTapToFocus(event.x / v.width.coerceAtLeast(1), event.y / v.height.coerceAtLeast(1))
             }
             true
@@ -466,6 +500,9 @@ class MainActivity : AppCompatActivity() {
         val chars = cameraManager.getCameraCharacteristics(cameraId)
         cameraCharacteristics = chars
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        maxZoomRatio = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f)
+            .coerceIn(1.0f, 6.0f)
+        zoomRatio = 1.0f
         hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         runOnUiThread {
             flashToggle.visibility = if (hasFlash) View.VISIBLE else View.GONE
@@ -580,6 +617,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         val chars = cameraCharacteristics ?: return
+        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        if (activeArray != null && zoomRatio > 1.01f) {
+            val cropW = (activeArray.width() / zoomRatio).toInt().coerceAtLeast(1)
+            val cropH = (activeArray.height() / zoomRatio).toInt().coerceAtLeast(1)
+            val left = activeArray.left + (activeArray.width() - cropW) / 2
+            val top = activeArray.top + (activeArray.height() - cropH) / 2
+            builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + cropW, top + cropH))
+        } else if (activeArray != null) {
+            builder.set(CaptureRequest.SCALER_CROP_REGION, activeArray)
+        }
         val step = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
         val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         if (step > 0f && range != null) {
@@ -958,13 +1005,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showFocusRing(x: Float, y: Float) {
+        val half = (focusRing.width.takeIf { it > 0 } ?: 64) / 2f
+        focusRing.translationX = x - half
+        focusRing.translationY = y - half
+        focusRing.animate().cancel()
+        uiHandler.removeCallbacks(hideFocusRingRunnable)
+        focusRing.scaleX = 1.28f
+        focusRing.scaleY = 1.28f
+        focusRing.alpha = 1f
+        focusRing.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(130)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+        uiHandler.postDelayed(hideFocusRingRunnable, 750L)
+    }
+
+    private fun showZoomBadge(ratio: Float) {
+        zoomBadge.text = String.format(Locale.US, "%.1fx", ratio)
+        zoomBadge.animate().cancel()
+        zoomBadge.alpha = 1f
+        uiHandler.removeCallbacks(hideZoomBadgeRunnable)
+        uiHandler.postDelayed(hideZoomBadgeRunnable, 1200L)
+    }
+
     private fun updateFlashLabel() {
-        val label = when (flashMode) {
-            FLASH_ON -> R.string.flash_on
-            FLASH_TORCH -> R.string.flash_torch
-            else -> R.string.flash_off
+        val resId = when (flashMode) {
+            FLASH_ON -> R.drawable.ic_flash_on
+            FLASH_TORCH -> R.drawable.ic_flash_torch
+            else -> R.drawable.ic_flash_off
         }
-        flashToggle.setText(label)
+        flashToggle.setImageResource(resId)
     }
 
     private fun updateShutterStyle(recording: Boolean = activeRecorder != null) {
