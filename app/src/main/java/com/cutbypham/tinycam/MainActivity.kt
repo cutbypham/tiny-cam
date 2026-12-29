@@ -182,14 +182,7 @@ class MainActivity : AppCompatActivity() {
                 val halfStep = (next * 2f).toInt()
                 if (halfStep != lastZoomHalfTick) {
                     lastZoomHalfTick = halfStep
-                    val lightTick = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        HapticFeedbackConstants.SEGMENT_FREQUENT_TICK
-                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                        HapticFeedbackConstants.TEXT_HANDLE_MOVE
-                    } else {
-                        HapticFeedbackConstants.CLOCK_TICK
-                    }
-                    seekBar.performHapticFeedback(lightTick)
+                    seekBar.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 }
                 updateRepeatingRequest()
             }
