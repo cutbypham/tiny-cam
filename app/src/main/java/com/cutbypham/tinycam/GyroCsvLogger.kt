@@ -55,13 +55,15 @@ class GyroCsvLogger(
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // Scoped Storage (Android 10+) forbids non-media files like .gcsv inside DCIM/;
+                // save matching TC_*.gcsv into Download/TinyCam/ for easy Syncthing access.
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, csvName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "text/csv")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/TinyCam")
+                    put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TinyCam")
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
-                val uri = context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
+                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
                 if (uri != null) {
                     outputUri = uri
                     outStream = context.contentResolver.openOutputStream(uri)
