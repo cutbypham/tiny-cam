@@ -600,7 +600,7 @@ class MainActivity : AppCompatActivity() {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
                 val diff = abs(((orientation - deviceOrientationDeg) % 360 + 540) % 360 - 180)
-                if (diff <= 60) return
+                if (diff <= 52) return
                 val newDeg = when {
                     orientation in 45..134 -> 90
                     orientation in 135..224 -> 180
@@ -930,6 +930,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val chars = cameraCharacteristics ?: return
+        val lscModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
+        if (lscModes != null && lscModes.contains(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)) {
+            builder.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+        }
         val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
         if (activeArray != null && zoomRatio > 1.01f) {
             val cropW = (activeArray.width() / zoomRatio).toInt().coerceAtLeast(1)

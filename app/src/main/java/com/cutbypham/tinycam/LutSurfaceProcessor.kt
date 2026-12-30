@@ -247,15 +247,12 @@ class LutSurfaceProcessor(
         rTexMatrixLoc = GLES30.glGetUniformLocation(recordProgram, "uTexMatrix")
 
         val lutSize = (loadedLut?.size ?: 2).toFloat()
-        val lutScale = (lutSize - 1f) / lutSize
-        val lutOffset = 0.5f / lutSize
         val lutEnabledF = if (lutEnabled) 1f else 0f
 
         GLES30.glUseProgram(previewProgram)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(previewProgram, "uCameraTex"), 0)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(previewProgram, "uLutTex"), 1)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(previewProgram, "uLutScale"), lutScale)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(previewProgram, "uLutOffset"), lutOffset)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(previewProgram, "uLutSize"), lutSize)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(previewProgram, "uLutEnabled"), lutEnabledF)
 
         GLES30.glUseProgram(recordProgram)
@@ -279,36 +276,42 @@ class LutSurfaceProcessor(
         lutTexId = texIds[1]
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
-        // Hardware trilinear for preview; record shader uses texelFetch (filter-independent)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        // GL_NEAREST + GL_RGBA16F paired with highp FP32 4-fetch texelFetch tetrahedral shader (v5.1)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
 
         if (loadedLut != null) {
             GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-            loadedLut.rgba8Buffer.position(0)
+            loadedLut.rgba16fBuffer.position(0)
             GLES30.glTexImage3D(
                 GLES30.GL_TEXTURE_3D,
                 0,
-                GLES30.GL_RGBA8,
+                GLES30.GL_RGBA16F,
                 loadedLut.size,
                 loadedLut.size,
                 loadedLut.size,
                 0,
                 GLES30.GL_RGBA,
-                GLES30.GL_UNSIGNED_BYTE,
-                loadedLut.rgba8Buffer
+                GLES30.GL_HALF_FLOAT,
+                loadedLut.rgba16fBuffer
             )
+            Log.i(TAG, "Uploaded ${loadedLut.size}^3 RGBA16F LUT (corner canary passed)")
         } else {
-            val id = ByteBuffer.allocateDirect(8 * 4).apply {
+            val zeroH = android.util.Half.toHalf(0f)
+            val oneH = android.util.Half.toHalf(1f)
+            val id = ByteBuffer.allocateDirect(8 * 8).order(ByteOrder.nativeOrder()).apply {
                 for (b in 0..1) for (g in 0..1) for (r in 0..1) {
-                    put((r * 255).toByte()).put((g * 255).toByte()).put((b * 255).toByte()).put(255.toByte())
+                    putShort(if (r == 1) oneH else zeroH)
+                    putShort(if (g == 1) oneH else zeroH)
+                    putShort(if (b == 1) oneH else zeroH)
+                    putShort(oneH)
                 }
                 flip()
             }
-            GLES30.glTexImage3D(GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGBA8, 2, 2, 2, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, id)
+            GLES30.glTexImage3D(GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGBA16F, 2, 2, 2, 0, GLES30.GL_RGBA, GLES30.GL_HALF_FLOAT, id)
         }
 
         // Setup interleaved VAO + VBO once

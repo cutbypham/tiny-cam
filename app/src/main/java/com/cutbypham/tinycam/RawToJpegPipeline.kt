@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.params.RggbChannelVector
 import android.media.Image
 import android.media.MediaScannerConnection
 import android.os.Build
@@ -14,6 +15,7 @@ import android.os.Looper
 import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
+import java.io.BufferedOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -44,13 +46,13 @@ class RawToJpegPipeline(
 
     private val gpuWorker = Executors.newSingleThreadExecutor { r ->
         Thread {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
             r.run()
         }.apply { name = "TinyCam-RAW-GPU" }
     }
     private val encodeWorker = Executors.newSingleThreadExecutor { r ->
         Thread {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            Process.setThreadPriority(Process.THREAD_PRIORITY_MORE_FAVORABLE)
             r.run()
         }.apply { name = "TinyCam-JPEG-IO" }
     }
@@ -215,12 +217,46 @@ class RawToJpegPipeline(
             ccmVals[0] = 1f; ccmVals[4] = 1f; ccmVals[8] = 1f
         }
 
+        val postRawBoost = ((result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100) / 100f)
+            .coerceIn(1.0f, 8.0f)
+
+        val lscMap = result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
+        var lscBytes: ByteArray? = null
+        var lscW = 0
+        var lscH = 0
+        if (lscMap != null && lscMap.rowCount > 0 && lscMap.columnCount > 0) {
+            lscW = lscMap.columnCount
+            lscH = lscMap.rowCount
+            val bytes = ByteArray(lscW * lscH * 4)
+            var idx = 0
+            for (row in 0 until lscH) {
+                for (col in 0 until lscW) {
+                    val rRaw = lscMap.getGainFactor(RggbChannelVector.RED, col, row)
+                    val geRaw = lscMap.getGainFactor(RggbChannelVector.GREEN_EVEN, col, row)
+                    val goRaw = lscMap.getGainFactor(RggbChannelVector.GREEN_ODD, col, row)
+                    val bRaw = lscMap.getGainFactor(RggbChannelVector.BLUE, col, row)
+                    val gRaw = (geRaw + goRaw) * 0.5f
+
+                    val rG = (1f + (rRaw - 1f) * 0.75f).coerceIn(1f, 2.5f)
+                    val gG = (1f + (gRaw - 1f) * 0.75f).coerceIn(1f, 2.5f)
+                    val bG = (1f + (bRaw - 1f) * 0.75f).coerceIn(1f, 2.5f)
+
+                    bytes[idx++] = (((rG - 1f) * 0.5f).coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
+                    bytes[idx++] = (((gG - 1f) * 0.5f).coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
+                    bytes[idx++] = (((bG - 1f) * 0.5f).coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
+                    bytes[idx++] = 255.toByte()
+                }
+            }
+            lscBytes = bytes
+        }
+
         mainHandler.removeCallbacks(trimRunnable)
         val count = pendingCount.incrementAndGet()
         onQueueChanged(count)
 
         gpuWorker.execute {
             val t0 = System.currentTimeMillis()
+            var tGpuEnd = t0
             var acquired = false
             var bmp: Bitmap? = null
             try {
@@ -238,8 +274,13 @@ class RawToJpegPipeline(
                     wbB = wbB,
                     rotationDegrees = rotationDegrees,
                     ccm = ccmVals,
-                    zoomRatio = zoomRatio
+                    zoomRatio = zoomRatio,
+                    postRawBoost = postRawBoost,
+                    lscBytes = lscBytes,
+                    lscW = lscW,
+                    lscH = lscH
                 )
+                tGpuEnd = System.currentTimeMillis()
             } catch (t: Throwable) {
                 Log.e(TAG, "RAW GPU develop failed", t)
             } finally {
@@ -256,9 +297,11 @@ class RawToJpegPipeline(
             }
 
             encodeWorker.execute {
+                val tJpeg0 = System.currentTimeMillis()
                 try {
                     val name = saveBitmapJpeg(developed)
-                    Log.i(TAG, "RAW GPU+JPEG $name in ${System.currentTimeMillis() - t0}ms")
+                    val tDone = System.currentTimeMillis()
+                    Log.i(TAG, "RAW GPU+JPEG $name total=${tDone - t0}ms (gpu=${tGpuEnd - t0}ms jpeg=${tDone - tJpeg0}ms)")
                     onSaved(name)
                 } catch (t: Throwable) {
                     Log.e(TAG, "RAW JPEG save failed", t)
@@ -346,7 +389,11 @@ class RawToJpegPipeline(
         wbB: Float,
         rotationDegrees: Int,
         ccm: FloatArray,
-        zoomRatio: Float
+        zoomRatio: Float,
+        postRawBoost: Float = 1.0f,
+        lscBytes: ByteArray? = null,
+        lscW: Int = 0,
+        lscH: Int = 0
     ): Bitmap? {
         val invRange = 1f / max(1f, whiteLevel - blackLevel[0])
         val rowBytes = width * 2
@@ -359,19 +406,19 @@ class RawToJpegPipeline(
             else -> { p00 = 1; p01 = 2; p10 = 0; p11 = 1 }
         }
 
-        val maxSamples = (width / 16) * (height / 16) + 1
-        val rSamples = FloatArray(maxSamples)
+        val blIsZero = blackLevel.all { it <= 0f }
+        val maxSamples = (width / 48) * (height / 48) + 1
+        val rSamples = if (blIsZero) FloatArray(maxSamples) else null
         val gSamples = FloatArray(maxSamples)
-        val bSamples = FloatArray(maxSamples)
+        val bSamples = if (blIsZero) FloatArray(maxSamples) else null
         var sCount = 0
         var sumR = 0.0; var sumG = 0.0; var sumB = 0.0; var colorCount = 0
-        val blIsZero = blackLevel.all { it <= 0f }
         val bl0 = blackLevel[0]; val bl1 = blackLevel[1]; val bl2 = blackLevel[2]; val bl3 = blackLevel[3]
 
-        for (y in 0 until height - 1 step 16) {
+        for (y in 0 until height - 1 step 48) {
             val r0 = y * rowBytes
             val r1 = (y + 1) * rowBytes
-            for (x in 0 until width - 1 step 16) {
+            for (x in 0 until width - 1 step 48) {
                 val b0 = r0 + (x shl 1)
                 val b1 = r1 + (x shl 1)
                 val v0 = max(0f, ((rawBuf.getShort(b0).toInt() and 0xFFFF) - bl0) * invRange)
@@ -402,9 +449,9 @@ class RawToJpegPipeline(
                 }
 
                 if (sCount < maxSamples) {
-                    rSamples[sCount] = rVal
+                    if (rSamples != null) rSamples[sCount] = rVal
                     gSamples[sCount] = gAvg
-                    bSamples[sCount] = bVal
+                    if (bSamples != null) bSamples[sCount] = bVal
                     sCount++
                 }
                 colorCount++
@@ -414,11 +461,11 @@ class RawToJpegPipeline(
         val effectiveBl = blackLevel.clone()
         var estBlackG = 0f
         val evGain = if (sCount > 16) {
-            rSamples.sort(0, sCount)
             gSamples.sort(0, sCount)
-            bSamples.sort(0, sCount)
-            val idx005 = (sCount / 200).coerceAtLeast(0)
-            if (blIsZero) {
+            if (blIsZero && rSamples != null && bSamples != null) {
+                rSamples.sort(0, sCount)
+                bSamples.sort(0, sCount)
+                val idx005 = (sCount / 200).coerceAtLeast(0)
                 val blR = rSamples[idx005].coerceIn(0f, 0.06f)
                 val blG = gSamples[idx005].coerceIn(0f, 0.06f)
                 val blB = bSamples[idx005].coerceIn(0f, 0.06f)
@@ -429,9 +476,17 @@ class RawToJpegPipeline(
                 sumG = max(0.0, sumG - commonBl * colorCount)
                 sumB = max(0.0, sumB - commonBl * colorCount)
             }
-            val median = max(gSamples[sCount / 2] - estBlackG, 0.015f)
-            val gain = (0.18f / median).coerceIn(1.0f, 10.0f)
-            Log.i(TAG, "RAW stats: p50=$median estBl=${effectiveBl.joinToString("/")} evGain=$gain")
+            val p50 = max(gSamples[sCount / 2] - estBlackG, 0.008f)
+            val p98 = max(gSamples[(sCount * 98) / 100] - estBlackG, 0.05f)
+            val gainMid = 0.145f / p50
+            val gainHi = 1.30f / p98
+            val blended = if (gainHi < gainMid) {
+                minOf(gainMid, gainHi * 1.15f)
+            } else {
+                minOf(gainMid * 1.35f, gainHi * 0.85f)
+            }
+            val gain = max(blended, postRawBoost * 0.90f).coerceIn(1.0f, 8.0f)
+            Log.i(TAG, "RAW stats: p50=$p50 p98=$p98 estBl=${effectiveBl.joinToString("/")} evGain=$gain postRaw=$postRawBoost")
             gain
         } else {
             3.2f
@@ -456,6 +511,12 @@ class RawToJpegPipeline(
         val s8CalR = if (blIsZero && ccm[4] > 1.2f) 1.04f else 1.0f
         val s8CalB = if (blIsZero && ccm[4] > 1.2f) 1.08f else 1.0f
 
+        val wNorm = (evGain * 1.02f).coerceIn(1.40f, 2.40f).toDouble()
+        val wc = Math.pow(wNorm, 1.18)
+        val mc = Math.pow(0.18, 1.18)
+        val toneK = ((mc * wc * (1.0 - 0.20)) / maxOf(0.20 * wc - mc, 1e-4)).toFloat()
+        val toneS = ((wc + toneK) / wc).toFloat()
+
         return gpuDev.develop(
             rawBuf = rawBuf,
             width = width,
@@ -468,23 +529,32 @@ class RawToJpegPipeline(
             bScale = ratioB * s8CalB * evGain,
             ccm = ccm,
             rotationDegrees = rotationDegrees,
-            zoomRatio = zoomRatio
+            zoomRatio = zoomRatio,
+            toneK = toneK,
+            toneS = toneS,
+            lscBytes = lscBytes,
+            lscW = lscW,
+            lscH = lscH
         )
     }
 
     private fun saveBitmapJpeg(finalBmp: Bitmap): String {
-        val name = "TC_RAW_${SimpleDateFormat(NAME_FMT, Locale.US).format(System.currentTimeMillis())}.jpg"
+        val nowMs = System.currentTimeMillis()
+        val name = "TC_RAW_${SimpleDateFormat(NAME_FMT, Locale.US).format(nowMs)}.jpg"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
                 put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TinyCam")
+                put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                context.contentResolver.openOutputStream(uri)?.let { rawOut ->
+                    BufferedOutputStream(rawOut, 256 * 1024).use { out ->
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                    }
                 }
                 val done = ContentValues().apply {
                     put(MediaStore.Images.Media.IS_PENDING, 0)
@@ -498,8 +568,8 @@ class RawToJpegPipeline(
                 "TinyCam"
             ).apply { mkdirs() }
             val outFile = File(dir, name)
-            outFile.outputStream().use { out ->
-                finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            BufferedOutputStream(outFile.outputStream(), 256 * 1024).use { out ->
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
             }
             MediaScannerConnection.scanFile(
                 context,

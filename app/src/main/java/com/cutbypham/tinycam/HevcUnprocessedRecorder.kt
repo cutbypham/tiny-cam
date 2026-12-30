@@ -66,7 +66,8 @@ class HevcUnprocessedRecorder(
         private set
 
     fun start(onError: (Throwable) -> Unit): Surface {
-        val name = "TC_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(System.currentTimeMillis())}.mp4"
+        val nowMs = System.currentTimeMillis()
+        val name = "TC_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(nowMs)}.mp4"
         outputDisplayName = name
         firstAudioPtsUs = -1L
         lastVideoPtsUs = -1L
@@ -79,13 +80,18 @@ class HevcUnprocessedRecorder(
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
                 put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/TinyCam")
+                put(MediaStore.Video.Media.DATE_TAKEN, nowMs)
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
             val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                 ?: error("Failed to create MediaStore video entry")
             outputUri = uri
             pfd = context.contentResolver.openFileDescriptor(uri, "rw")
-                ?: error("Failed to open video file descriptor")
+                ?: run {
+                    runCatching { context.contentResolver.delete(uri, null, null) }
+                    outputUri = null
+                    error("Failed to open video file descriptor")
+                }
             muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
                 setOrientationHint(((orientationHint % 360) + 360) % 360)
             }
@@ -110,7 +116,7 @@ class HevcUnprocessedRecorder(
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
             setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         }
         val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
         vCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -165,22 +171,29 @@ class HevcUnprocessedRecorder(
             muxerStarted = false
         }
         runCatching { pfd?.close() }
+        val wroteVideo = lastVideoPtsUs >= 0L
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             outputUri?.let { uri ->
-                val done = ContentValues().apply {
-                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                if (wroteVideo) {
+                    val done = ContentValues().apply {
+                        put(MediaStore.Video.Media.IS_PENDING, 0)
+                    }
+                    runCatching { context.contentResolver.update(uri, done, null, null) }
+                } else {
+                    runCatching { context.contentResolver.delete(uri, null, null) }
                 }
-                runCatching { context.contentResolver.update(uri, done, null, null) }
             }
         } else {
             legacyOutputFile?.let { file ->
-                if (file.exists()) {
+                if (wroteVideo && file.exists()) {
                     MediaScannerConnection.scanFile(
                         context,
                         arrayOf(file.absolutePath),
                         arrayOf("video/mp4"),
                         null
                     )
+                } else if (!wroteVideo && file.exists()) {
+                    runCatching { file.delete() }
                 }
             }
         }

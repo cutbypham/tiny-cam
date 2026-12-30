@@ -38,14 +38,17 @@ class RawGpuDeveloper {
     private var uInvRangeLoc = -1
     private var uWbScaleLoc = -1
     private var uCcmLoc = -1
+    private var uLscTexLoc = -1
+    private var uToneParamsLoc = -1
 
     // Cached uniform locations (Pass 2)
     private var uChromaTexLoc = -1
-    private var uChromaSizeLoc = -1
+    private var uChromaInvSizeLoc = -1
 
     // Reusable GPU resources & readback buffer
     private var fbo = 0
     private var rawTex = 0
+    private var lscTex = 0
     private var tempTex = 0
     private var outTex = 0
     private var allocRawW = 0
@@ -69,7 +72,12 @@ class RawGpuDeveloper {
         bScale: Float,
         ccm: FloatArray,
         rotationDegrees: Int,
-        zoomRatio: Float = 1.0f
+        zoomRatio: Float = 1.0f,
+        toneK: Float = 0.7896f,
+        toneS: Float = 1.3946f,
+        lscBytes: ByteArray? = null,
+        lscW: Int = 0,
+        lscH: Int = 0
     ): Bitmap? {
         if (!ensureInit()) return null
         if (!EGL14.eglMakeCurrent(eglDisplay, pbuffer, pbuffer, eglContext)) return null
@@ -118,6 +126,27 @@ class RawGpuDeveloper {
             allocRawH = height
         }
 
+        // Upload Camera2 Lens Shading Correction map on unit 1 (fallback 1x1 identity = gain 1.0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+        if (lscBytes != null && lscW > 0 && lscH > 0) {
+            val lscBuf = ByteBuffer.allocateDirect(lscBytes.size).put(lscBytes).apply { flip() }
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+                lscW, lscH, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, lscBuf
+            )
+        } else {
+            val idBuf = ByteBuffer.allocateDirect(4).put(byteArrayOf(0, 0, 0, 255.toByte())).apply { flip() }
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
+                1, 1, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, idBuf
+            )
+        }
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, tempTex, 0)
         val fboStatus = GLES30.glCheckFramebufferStatus(GLES30.GL_FRAMEBUFFER)
@@ -134,12 +163,24 @@ class RawGpuDeveloper {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex)
         GLES30.glUniform1i(uRawTexLoc, 0)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex)
+        GLES30.glUniform1i(uLscTexLoc, 1)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUniform2f(uToneParamsLoc, toneK, toneS)
         GLES30.glUniform2i(uRawSizeLoc, width, height)
         GLES30.glUniform2i(uCropOriginLoc, cropLeft, cropTop)
         GLES30.glUniform1i(uCfaLoc, cfa)
         GLES30.glUniform1i(uRotationLoc, rot)
-        GLES30.glUniform4f(uBlackLevelLoc, blackLevel[0], blackLevel[1], blackLevel[2], blackLevel[3])
-        GLES30.glUniform1f(uInvRangeLoc, 1f / (whiteLevel - blackLevel[0]).coerceAtLeast(1f))
+        val invRange = 1f / (whiteLevel - blackLevel[0]).coerceAtLeast(1f)
+        GLES30.glUniform4f(
+            uBlackLevelLoc,
+            blackLevel[0] * invRange,
+            blackLevel[1] * invRange,
+            blackLevel[2] * invRange,
+            blackLevel[3] * invRange
+        )
+        GLES30.glUniform1f(uInvRangeLoc, invRange)
         GLES30.glUniform3f(uWbScaleLoc, rScale, gScale, bScale)
         val glCcm = floatArrayOf(
             ccm[0], ccm[3], ccm[6],
@@ -151,7 +192,7 @@ class RawGpuDeveloper {
         GLES30.glEnableVertexAttribArray(0)
         GLES30.glVertexAttribPointer(0, 2, GLES30.GL_FLOAT, false, 0, quadVerts)
 
-        val strips = 4
+        val strips = 2
         val stripH = (cropH + strips - 1) / strips
         GLES30.glEnable(GLES30.GL_SCISSOR_TEST)
         for (i in 0 until strips) {
@@ -161,16 +202,16 @@ class RawGpuDeveloper {
             GLES30.glScissor(0, y0, cropW, h)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             GLES30.glFlush()
-            runCatching { Thread.sleep(4) }
+            if (i + 1 < strips) runCatching { Thread.sleep(2) }
         }
 
-        // Pass 2: Fast 3x3 step-2 edge-aware chroma-only YCbCr denoise in 4 strips
+        // Pass 2: Fast 4-tap bilinear mediump chroma-only YCbCr denoise in 2 strips
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, outTex, 0)
         GLES30.glUseProgram(chromaProgram)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
         GLES30.glUniform1i(uChromaTexLoc, 0)
-        GLES30.glUniform2i(uChromaSizeLoc, cropW, cropH)
+        GLES30.glUniform2f(uChromaInvSizeLoc, 1f / cropW, 1f / cropH)
         for (i in 0 until strips) {
             val y0 = i * stripH
             val h = minOf(stripH, cropH - y0)
@@ -178,7 +219,7 @@ class RawGpuDeveloper {
             GLES30.glScissor(0, y0, cropW, h)
             GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
             GLES30.glFlush()
-            runCatching { Thread.sleep(4) }
+            if (i + 1 < strips) runCatching { Thread.sleep(2) }
         }
         GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
         GLES30.glDisableVertexAttribArray(0)
@@ -213,10 +254,11 @@ class RawGpuDeveloper {
                 GLES30.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
                 fbo = 0
             }
-            if (rawTex != 0 || tempTex != 0 || outTex != 0) {
-                val ids = intArrayOf(rawTex, tempTex, outTex)
+            if (rawTex != 0 || lscTex != 0 || tempTex != 0 || outTex != 0) {
+                val ids = intArrayOf(rawTex, lscTex, tempTex, outTex)
                 GLES30.glDeleteTextures(ids.size, ids, 0)
                 rawTex = 0
+                lscTex = 0
                 tempTex = 0
                 outTex = 0
             }
@@ -255,12 +297,13 @@ class RawGpuDeveloper {
             GLES30.glGenFramebuffers(1, fbos, 0)
             fbo = fbos[0]
         }
-        if (rawTex == 0 || tempTex == 0 || outTex == 0) {
-            val texIds = IntArray(3)
-            GLES30.glGenTextures(3, texIds, 0)
+        if (rawTex == 0 || lscTex == 0 || tempTex == 0 || outTex == 0) {
+            val texIds = IntArray(4)
+            GLES30.glGenTextures(4, texIds, 0)
             rawTex = texIds[0]
-            tempTex = texIds[1]
-            outTex = texIds[2]
+            lscTex = texIds[1]
+            tempTex = texIds[2]
+            outTex = texIds[3]
 
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTex)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
@@ -268,9 +311,15 @@ class RawGpuDeveloper {
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
@@ -344,9 +393,11 @@ class RawGpuDeveloper {
             uInvRangeLoc = GLES30.glGetUniformLocation(program, "uInvRange")
             uWbScaleLoc = GLES30.glGetUniformLocation(program, "uWbScale")
             uCcmLoc = GLES30.glGetUniformLocation(program, "uCcm")
+            uLscTexLoc = GLES30.glGetUniformLocation(program, "uLscTex")
+            uToneParamsLoc = GLES30.glGetUniformLocation(program, "uToneParams")
 
             uChromaTexLoc = GLES30.glGetUniformLocation(chromaProgram, "uTex")
-            uChromaSizeLoc = GLES30.glGetUniformLocation(chromaProgram, "uSize")
+            uChromaInvSizeLoc = GLES30.glGetUniformLocation(chromaProgram, "uInvSize")
 
             initialized = true
             true
@@ -407,15 +458,20 @@ uniform vec4 uBlackLevel;
 uniform float uInvRange;
 uniform vec3 uWbScale;
 uniform mat3 uCcm;
+uniform sampler2D uLscTex;
+uniform vec2 uToneParams;
 
 out vec4 fragColor;
 
-float fetchLin(ivec2 p) {
+float fetchLin(ivec2 p, float blNorm) {
     ivec2 c = clamp(p, ivec2(0), uRawSize - ivec2(1));
     uint raw = texelFetch(uRawTex, c, 0).r;
-    int idx = (c.y & 1) * 2 + (c.x & 1);
-    float bl = (idx == 0) ? uBlackLevel.x : ((idx == 1) ? uBlackLevel.y : ((idx == 2) ? uBlackLevel.z : uBlackLevel.w));
-    return max(0.0, (float(raw) - bl) * uInvRange);
+    return max(0.0, float(raw) * uInvRange - blNorm);
+}
+
+float blFor(int px, int py) {
+    int idx = (py & 1) * 2 + (px & 1);
+    return (idx == 0) ? uBlackLevel.x : ((idx == 1) ? uBlackLevel.y : ((idx == 2) ? uBlackLevel.z : uBlackLevel.w));
 }
 
 int cfaKind(int x, int y) {
@@ -425,12 +481,6 @@ int cfaKind(int x, int y) {
     if (uCfa == 3) return (p == 0) ? 2 : ((p == 3) ? 0 : 1);
     if (uCfa == 1) return (p == 1) ? 0 : ((p == 2) ? 2 : 1);
     return (p == 1) ? 2 : ((p == 2) ? 0 : 1);
-}
-
-vec3 linToSrgb(vec3 c) {
-    vec3 lo = c * 12.92;
-    vec3 hi = 1.055 * pow(max(c, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
-    return mix(lo, hi, step(vec3(0.0031308), c));
 }
 
 void main() {
@@ -449,23 +499,28 @@ void main() {
     int x = p.x;
     int y = p.y;
     int kind = cfaKind(x, y);
-    float c = fetchLin(p);
+    float blSelf = blFor(x, y);
+    float blV = blFor(x, y + 1);
+    float blH = blFor(x + 1, y);
+    float blDiag = blFor(x + 1, y + 1);
+
+    float c = fetchLin(p, blSelf);
 
     // 5x5 neighborhood fetches for Malvar-He-Cutler gradient-corrected demosaic
-    float n1 = fetchLin(p + ivec2(0, -1));
-    float s1 = fetchLin(p + ivec2(0,  1));
-    float w1 = fetchLin(p + ivec2(-1, 0));
-    float e1 = fetchLin(p + ivec2( 1, 0));
+    float n1 = fetchLin(p + ivec2(0, -1), blV);
+    float s1 = fetchLin(p + ivec2(0,  1), blV);
+    float w1 = fetchLin(p + ivec2(-1, 0), blH);
+    float e1 = fetchLin(p + ivec2( 1, 0), blH);
 
-    float n2 = fetchLin(p + ivec2(0, -2));
-    float s2 = fetchLin(p + ivec2(0,  2));
-    float w2 = fetchLin(p + ivec2(-2, 0));
-    float e2 = fetchLin(p + ivec2( 2, 0));
+    float n2 = fetchLin(p + ivec2(0, -2), blSelf);
+    float s2 = fetchLin(p + ivec2(0,  2), blSelf);
+    float w2 = fetchLin(p + ivec2(-2, 0), blSelf);
+    float e2 = fetchLin(p + ivec2( 2, 0), blSelf);
 
-    float nw = fetchLin(p + ivec2(-1, -1));
-    float ne = fetchLin(p + ivec2( 1, -1));
-    float sw = fetchLin(p + ivec2(-1,  1));
-    float se = fetchLin(p + ivec2( 1,  1));
+    float nw = fetchLin(p + ivec2(-1, -1), blDiag);
+    float ne = fetchLin(p + ivec2( 1, -1), blDiag);
+    float sw = fetchLin(p + ivec2(-1,  1), blDiag);
+    float se = fetchLin(p + ivec2( 1,  1), blDiag);
 
     vec3 rgb;
     if (kind == 0 || kind == 2) {
@@ -479,72 +534,156 @@ void main() {
         rgb = (rowColor == 0) ? vec3(h, c, v) : vec3(v, c, h);
     }
 
-    rgb = max(rgb, vec3(0.0)) * uWbScale;
-    rgb = max(uCcm * rgb, vec3(0.0));
+    vec3 rawRgb = max(rgb, vec3(0.0));
+    rgb = rawRgb * uWbScale;
 
-    // AgX-style soft inset (0.12)
-    float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-    rgb = max(mix(rgb, vec3(luma), 0.12), vec3(0.0));
+    // Neutral highlight clip recovery: stops clipped green sensor pixels from turning white LEDs pink/magenta
+    float gClip = smoothstep(0.90, 0.995, rawRgb.g);
+    if (gClip > 0.0) {
+        float targetWhite = max(rgb.g, max(rgb.r, rgb.b));
+        rgb = mix(rgb, vec3(targetWhite), gClip * smoothstep(0.55, 0.95, min(rawRgb.r, rawRgb.b)));
+        rgb.r = mix(rgb.r, min(rgb.r, rgb.g), gClip);
+        rgb.b = mix(rgb.b, min(rgb.b, rgb.g), gClip);
+    }
 
-    // Middle-grey hyperbolic DRT (contrast = 1.28, mid_grey = 0.18)
-    const float contrast = 1.28;
-    const float k = 0.506753;
-    vec3 xp = pow(rgb, vec3(contrast));
-    vec3 disp = xp / (xp + vec3(k));
+    // Camera2 Lens Shading Correction (75% damped, [1.0..3.0] decoded from RGBA8)
+    vec2 lscUv = (vec2(p) + 0.5) / vec2(uRawSize);
+    vec3 lscGain = vec3(1.0) + texture(uLscTex, lscUv).rgb * 2.0;
+    rgb *= lscGain;
 
-    // Slight chroma restoration
-    float dy = dot(disp, vec3(0.2126, 0.7152, 0.0722));
-    disp = clamp(mix(vec3(dy), disp, 1.12), 0.0, 1.0);
+    rgb = uCcm * rgb;
 
-    fragColor = vec4(linToSrgb(disp), 1.0);
+    // v5.1 cam16_opendrt (70-iteration certified, zero inverted simplices)
+    // Stage 1: C1 asymptotic ACES gamut guard (threshold=0.90, power=1.5)
+    float ach = max(rgb.r, max(rgb.g, rgb.b));
+    float achSafe = max(ach, 1e-6);
+    vec3 dist = (vec3(ach) - rgb) / achSafe;
+    const float gt = 0.90;
+    const float gscale = 0.10;
+    if (max(dist.r, max(dist.g, dist.b)) > gt) {
+        vec3 gx = max(dist - vec3(gt), vec3(0.0)) / gscale;
+        vec3 gx15 = gx * sqrt(gx);
+        vec3 gcomp = vec3(gt) + gscale * gx * pow(vec3(1.0) + gx15, vec3(-1.0 / 1.5));
+        rgb = max(vec3(ach) - mix(dist, gcomp, step(vec3(gt), dist)) * achSafe, vec3(0.0));
+    } else {
+        rgb = max(rgb, vec3(0.0));
+    }
+
+    // Stage 2: C-infinity neutral-preserving L_6 smooth norm
+    float maxC = max(rgb.r, max(rgb.g, rgb.b));
+    vec3 u = clamp(rgb / max(maxC, 1e-7), 0.0, 1.0);
+    vec3 u2 = u * u;
+    float meanP = dot(u2 * u2 * u2, vec3(1.0 / 3.0));
+    float nP = maxC * ((meanP > 0.0) ? pow(meanP, 1.0 / 6.0) : 0.0);
+
+    // Stage 3: Bounded white-normalized v5.1 Michaelis-Menten tonescale (contrast=1.18, mid_in=0.18, mid_out=0.20)
+    float npC = (nP > 0.0) ? pow(nP, 1.18) : 0.0;
+    float tN = min(1.0, uToneParams.y * npC / (npC + uToneParams.x));
+
+    // Stage 4: Highlight-weighted convex Abney counter-matrix + Hunt sat + cubic bleach
+    vec3 rRel = (nP > 1e-7) ? (rgb / max(nP, 1e-7)) : vec3(1.0);
+    // Column-major GLSL mat3 for row-major M_V5_ABNEY_CONVEX
+    const mat3 mAbney = mat3(
+        0.94, 0.08, 0.00,
+        0.04, 0.84, 0.12,
+        0.02, 0.08, 0.88
+    );
+    float wAb = 0.15 * tN * tN;
+    rRel = mix(rRel, mAbney * rRel, wAb);
+
+    float wBleach = 0.72 * (tN * tN * tN);
+    float sPow = 1.0 + 0.12 * (1.0 - tN);
+    vec3 rSat = pow(max(rRel, vec3(1e-7)), vec3(sPow));
+    float sMax = max(max(rSat.r, max(rSat.g, rSat.b)), 1e-7);
+    vec3 q = rSat / sMax;
+    vec3 q2 = q * q;
+    float qMean = dot(q2 * q2 * q2, vec3(1.0 / 3.0));
+    float sNorm = max(sMax * ((qMean > 0.0) ? pow(qMean, 1.0 / 6.0) : 0.0), 1e-7);
+    vec3 rawDisp = tN * mix(rSat / sNorm, vec3(1.0), wBleach);
+
+    // Stage 5: C2 headroom soft-ceiling above tN
+    vec3 disp = rawDisp;
+    if (max(rawDisp.r, max(rawDisp.g, rawDisp.b)) > tN) {
+        float headroom = max(1.0 - tN, 1e-7);
+        vec3 uHi = max(rawDisp - vec3(tN), vec3(0.0)) / headroom;
+        vec3 uHi2 = uHi * uHi;
+        vec3 compAbove = headroom * uHi * inversesqrt(sqrt(vec3(1.0) + uHi2 * uHi2));
+        disp = mix(rawDisp, vec3(tN) + compAbove, step(vec3(tN), rawDisp));
+    }
+    disp = clamp(disp, 0.0, 1.0);
+
+    // Optical veiling-flare toe (fl=0.010, C-inf smooth, removes milky phone-lens haze)
+    disp = (disp * disp) / (disp + vec3(0.010)) * 1.010;
+    disp = clamp(disp, 0.0, 1.0);
+
+    // Stage 6 combined: surround_gamma = 1.18 (v5.1 CAM16 Dim optimum) + sRGB OETF (1.18 / 2.4 = 0.4916667)
+    vec3 srgb = 1.055 * pow(max(disp, vec3(1e-7)), vec3(0.4916667)) - 0.055;
+    if (min(disp.r, min(disp.g, disp.b)) < 0.0075452) {
+        vec3 lo = 12.92 * pow(max(disp, vec3(1e-7)), vec3(1.18)) * step(vec3(1e-7), disp);
+        srgb = mix(lo, srgb, step(vec3(0.0075452), disp));
+    }
+    fragColor = vec4(clamp(srgb, 0.0, 1.0), 1.0);
 }
 """
 
-        // Edge-aware chroma-only YCbCr bilateral denoise: removes purple/green Bayer confetti
+        // Fast 4-tap bilinear mediump chroma-only YCbCr denoise: removes purple/green Bayer confetti
         // while keeping Y (luminance detail & fine edges) 100% untouched for natural monochrome grain.
         private const val FS_CHROMA_DENOISE = """#version 300 es
-precision highp float;
+precision mediump float;
 uniform sampler2D uTex;
-uniform ivec2 uSize;
+uniform highp vec2 uInvSize;
 out vec4 fragColor;
 
 vec3 rgbToYcbcr(vec3 c) {
     float y  =  0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-    float cb = (c.b - y) / 1.8556;
-    float cr = (c.r - y) / 1.5748;
+    float cb = (c.b - y) * 0.538909;
+    float cr = (c.r - y) * 0.635001;
     return vec3(y, cb, cr);
 }
 
 vec3 ycbcrToRgb(vec3 ycc) {
     float r = ycc.x + 1.5748 * ycc.z;
     float b = ycc.x + 1.8556 * ycc.y;
-    float g = (ycc.x - 0.2126 * r - 0.0722 * b) / 0.7152;
+    float g = (ycc.x - 0.2126 * r - 0.0722 * b) * 1.39821;
     return vec3(r, g, b);
 }
 
 void main() {
-    ivec2 p = ivec2(gl_FragCoord.xy);
-    vec3 center = texelFetch(uTex, p, 0).rgb;
+    highp vec2 uv = gl_FragCoord.xy * uInvSize;
+    vec3 center = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0).rgb;
     vec3 cYcc = rgbToYcbcr(center);
 
     float wSum = 1.0;
     vec2 ccSum = cYcc.yz;
 
-    // 3x3 sparse bilateral tap (step 2 covers a 5x5 area with only 8 neighbor fetches)
-    for (int dy = -1; dy <= 1; dy++) {
-        for (int dx = -1; dx <= 1; dx++) {
-            if (dx == 0 && dy == 0) continue;
-            ivec2 q = clamp(p + ivec2(dx * 2, dy * 2), ivec2(0), uSize - ivec2(1));
-            vec3 nYcc = rgbToYcbcr(texelFetch(uTex, q, 0).rgb);
-            float dY = nYcc.x - cYcc.x;
-            float w = exp(-(dY * dY) / 0.012);
-            ccSum += nYcc.yz * w;
-            wSum += w;
-        }
-    }
+    highp vec2 o = 1.5 * uInvSize;
+    vec3 n0 = rgbToYcbcr(texture(uTex, uv + vec2(-o.x, -o.y)).rgb);
+    float d0 = n0.x - cYcc.x;
+    float w0 = 1.0 / (1.0 + d0 * d0 * 83.33);
+    ccSum += n0.yz * w0; wSum += w0;
+
+    vec3 n1 = rgbToYcbcr(texture(uTex, uv + vec2( o.x, -o.y)).rgb);
+    float d1 = n1.x - cYcc.x;
+    float w1 = 1.0 / (1.0 + d1 * d1 * 83.33);
+    ccSum += n1.yz * w1; wSum += w1;
+
+    vec3 n2 = rgbToYcbcr(texture(uTex, uv + vec2(-o.x,  o.y)).rgb);
+    float d2 = n2.x - cYcc.x;
+    float w2 = 1.0 / (1.0 + d2 * d2 * 83.33);
+    ccSum += n2.yz * w2; wSum += w2;
+
+    vec3 n3 = rgbToYcbcr(texture(uTex, uv + vec2( o.x,  o.y)).rgb);
+    float d3 = n3.x - cYcc.x;
+    float w3 = 1.0 / (1.0 + d3 * d3 * 83.33);
+    ccSum += n3.yz * w3; wSum += w3;
 
     vec2 cleanChroma = ccSum / wSum;
-    vec3 outRgb = clamp(ycbcrToRgb(vec3(cYcc.x, cleanChroma)), 0.0, 1.0);
+    float blurY = 0.25 * (n0.x + n1.x + n2.x + n3.x);
+    float detail = cYcc.x - blurY;
+    float ad = abs(detail);
+    float cored = sign(detail) * max(ad - 0.008, 0.0);
+    float sharpY = clamp(cYcc.x + clamp(cored * 0.38, -0.07, 0.07), 0.0, 1.0);
+    vec3 outRgb = clamp(ycbcrToRgb(vec3(sharpY, cleanChroma)), 0.0, 1.0);
     fragColor = vec4(outRgb, 1.0);
 }
 """

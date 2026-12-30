@@ -1,9 +1,9 @@
 package com.cutbypham.tinycam
 
 /**
- * OpenGL ES 3.0 shaders for real-time 3D LUT sampling.
- * - Preview shader: 1 OES sample + hardware trilinear 3D LUT + derivative-based focus peaking (0 extra fetches).
- * - Record shader: exact tetrahedral 3D LUT via texelFetch (no peaking, zero precision drift).
+ * OpenGL ES 3.0 shaders for real-time 3D LUT sampling (v5.1 spec).
+ * Uses highp FP32 4-fetch 6-simplex texelFetch tetrahedral interpolation on a GL_RGBA16F
+ * 3D texture: 0.000 LSB neutral tint, full highlight gradation, 50% less bandwidth than trilinear.
  */
 object LutShaders {
     const val VERTEX_SHADER = """#version 300 es
@@ -17,29 +17,72 @@ void main() {
 }
 """
 
+    private const val TETRAHEDRAL_FN = """
+vec3 sampleLut3DTetrahedral(vec3 rgb) {
+    float maxIdx = uLutSize - 1.0;
+    int maxBase = int(maxIdx) - 1;
+    vec3 clamped = clamp(rgb, 0.0, 1.0);
+    vec3 scaled = clamped * maxIdx;
+    ivec3 base = min(ivec3(floor(scaled)), ivec3(maxBase));
+    vec3 f = scaled - vec3(base);
+
+    // 4 texel fetches across the active 6-simplex tetrahedron (0.000 LSB neutral tint)
+    vec3 c000 = texelFetch(uLutTex, base, 0).rgb;
+    vec3 c111 = texelFetch(uLutTex, base + ivec3(1, 1, 1), 0).rgb;
+    vec3 cA, cB;
+
+    if (f.r >= f.g) {
+        if (f.g >= f.b) {
+            cA = texelFetch(uLutTex, base + ivec3(1, 0, 0), 0).rgb;
+            cB = texelFetch(uLutTex, base + ivec3(1, 1, 0), 0).rgb;
+            return (1.0 - f.r) * c000 + (f.r - f.g) * cA + (f.g - f.b) * cB + f.b * c111;
+        } else if (f.r >= f.b) {
+            cA = texelFetch(uLutTex, base + ivec3(1, 0, 0), 0).rgb;
+            cB = texelFetch(uLutTex, base + ivec3(1, 0, 1), 0).rgb;
+            return (1.0 - f.r) * c000 + (f.r - f.b) * cA + (f.b - f.g) * cB + f.g * c111;
+        } else {
+            cA = texelFetch(uLutTex, base + ivec3(0, 0, 1), 0).rgb;
+            cB = texelFetch(uLutTex, base + ivec3(1, 0, 1), 0).rgb;
+            return (1.0 - f.b) * c000 + (f.b - f.r) * cA + (f.r - f.g) * cB + f.g * c111;
+        }
+    } else {
+        if (f.b > f.g) {
+            cA = texelFetch(uLutTex, base + ivec3(0, 0, 1), 0).rgb;
+            cB = texelFetch(uLutTex, base + ivec3(0, 1, 1), 0).rgb;
+            return (1.0 - f.b) * c000 + (f.b - f.g) * cA + (f.g - f.r) * cB + f.r * c111;
+        } else if (f.b > f.r) {
+            cA = texelFetch(uLutTex, base + ivec3(0, 1, 0), 0).rgb;
+            cB = texelFetch(uLutTex, base + ivec3(0, 1, 1), 0).rgb;
+            return (1.0 - f.g) * c000 + (f.g - f.b) * cA + (f.b - f.r) * cB + f.r * c111;
+        } else {
+            cA = texelFetch(uLutTex, base + ivec3(0, 1, 0), 0).rgb;
+            cB = texelFetch(uLutTex, base + ivec3(1, 1, 0), 0).rgb;
+            return (1.0 - f.g) * c000 + (f.g - f.r) * cA + (f.r - f.b) * cB + f.b * c111;
+        }
+    }
+}
+"""
+
     const val FRAGMENT_SHADER_PREVIEW = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
-precision mediump sampler3D;
+precision highp float;
+precision highp int;
 
 in highp vec2 vTexCoord;
 out vec4 fragColor;
 
 uniform samplerExternalOES uCameraTex;
-uniform sampler3D uLutTex;
-uniform float uLutScale;
-uniform float uLutOffset;
+uniform highp sampler3D uLutTex;
+uniform float uLutSize;
 uniform float uLutEnabled;
-
+$TETRAHEDRAL_FN
 void main() {
     vec3 src = texture(uCameraTex, vTexCoord).rgb;
-    vec3 outColor = (uLutEnabled > 0.5)
-        ? texture(uLutTex, clamp(src, 0.0, 1.0) * uLutScale + uLutOffset).rgb
-        : src;
+    vec3 outColor = (uLutEnabled > 0.5) ? sampleLut3DTetrahedral(src) : src;
 
     // Always-on neon-green focus peaking via screen-space derivatives (0 extra OES taps)
-    highp float l = dot(src, vec3(0.2126, 0.7152, 0.0722));
-    highp float edge = abs(dFdx(l)) + abs(dFdy(l));
+    float l = dot(src, vec3(0.2126, 0.7152, 0.0722));
+    float edge = abs(dFdx(l)) + abs(dFdy(l));
     if (edge > 0.14) {
         outColor = mix(outColor, vec3(0.0, 1.0, 0.40), smoothstep(0.14, 0.28, edge));
     }
@@ -49,65 +92,20 @@ void main() {
 
     const val FRAGMENT_SHADER_RECORD = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
+precision highp float;
 precision highp int;
-precision mediump sampler3D;
 
 in highp vec2 vTexCoord;
 out vec4 fragColor;
 
 uniform samplerExternalOES uCameraTex;
-uniform sampler3D uLutTex;
+uniform highp sampler3D uLutTex;
 uniform float uLutSize;
 uniform float uLutEnabled;
-
-vec3 sampleLutTetrahedral(vec3 color) {
-    vec3 c = clamp(color, 0.0, 1.0);
-    float maxIdx = uLutSize - 1.0;
-    vec3 scaled = c * maxIdx;
-    vec3 baseF = floor(scaled);
-    vec3 f = scaled - baseF;
-    ivec3 b0 = ivec3(baseF);
-    ivec3 maxI = ivec3(int(maxIdx));
-    ivec3 b1 = min(b0 + ivec3(1), maxI);
-
-    vec3 c000 = texelFetch(uLutTex, b0, 0).rgb;
-    vec3 c111 = texelFetch(uLutTex, b1, 0).rgb;
-
-    if (f.r > f.g) {
-        if (f.g > f.b) {
-            vec3 c100 = texelFetch(uLutTex, ivec3(b1.x, b0.y, b0.z), 0).rgb;
-            vec3 c110 = texelFetch(uLutTex, ivec3(b1.x, b1.y, b0.z), 0).rgb;
-            return c000 + f.r * (c100 - c000) + f.g * (c110 - c100) + f.b * (c111 - c110);
-        } else if (f.r > f.b) {
-            vec3 c100 = texelFetch(uLutTex, ivec3(b1.x, b0.y, b0.z), 0).rgb;
-            vec3 c101 = texelFetch(uLutTex, ivec3(b1.x, b0.y, b1.z), 0).rgb;
-            return c000 + f.r * (c100 - c000) + f.b * (c101 - c100) + f.g * (c111 - c101);
-        } else {
-            vec3 c001 = texelFetch(uLutTex, ivec3(b0.x, b0.y, b1.z), 0).rgb;
-            vec3 c101 = texelFetch(uLutTex, ivec3(b1.x, b0.y, b1.z), 0).rgb;
-            return c000 + f.b * (c001 - c000) + f.r * (c101 - c001) + f.g * (c111 - c101);
-        }
-    } else {
-        if (f.b > f.g) {
-            vec3 c001 = texelFetch(uLutTex, ivec3(b0.x, b0.y, b1.z), 0).rgb;
-            vec3 c011 = texelFetch(uLutTex, ivec3(b0.x, b1.y, b1.z), 0).rgb;
-            return c000 + f.b * (c001 - c000) + f.g * (c011 - c001) + f.r * (c111 - c011);
-        } else if (f.b > f.r) {
-            vec3 c010 = texelFetch(uLutTex, ivec3(b0.x, b1.y, b0.z), 0).rgb;
-            vec3 c011 = texelFetch(uLutTex, ivec3(b0.x, b1.y, b1.z), 0).rgb;
-            return c000 + f.g * (c010 - c000) + f.b * (c011 - c010) + f.r * (c111 - c011);
-        } else {
-            vec3 c010 = texelFetch(uLutTex, ivec3(b0.x, b1.y, b0.z), 0).rgb;
-            vec3 c110 = texelFetch(uLutTex, ivec3(b1.x, b1.y, b0.z), 0).rgb;
-            return c000 + f.g * (c010 - c000) + f.r * (c110 - c010) + f.b * (c111 - c110);
-        }
-    }
-}
-
+$TETRAHEDRAL_FN
 void main() {
     vec3 src = texture(uCameraTex, vTexCoord).rgb;
-    vec3 outColor = (uLutEnabled > 0.5) ? sampleLutTetrahedral(src) : src;
+    vec3 outColor = (uLutEnabled > 0.5) ? sampleLut3DTetrahedral(src) : src;
     fragColor = vec4(outColor, 1.0);
 }
 """

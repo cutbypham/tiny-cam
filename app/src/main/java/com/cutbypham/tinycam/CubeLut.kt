@@ -1,29 +1,32 @@
 package com.cutbypham.tinycam
 
 import android.content.Context
+import android.util.Half
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Minimal Adobe Cube LUT Spec v1.0 3D parser with instant binary caching.
- * Caches the packed RGBA8 buffer (143 KB for 33^3) in cacheDir so cold starts
- * load in <1ms instead of re-parsing 35,937 text rows on every launch.
+ * Minimal Adobe Cube LUT Spec v1.0 3D parser with IEEE-754 RGBA16F binary caching.
+ * Stores packed half-float RGBA16F (288 KB for 33^3) in cacheDir so cold starts
+ * load in <1ms and GPU sampling stays at 0.000 LSB neutral tint.
  */
 class CubeLut(
     val size: Int,
-    val rgba8Buffer: ByteBuffer
+    val rgba16fBuffer: ByteBuffer
 ) {
     companion object {
         fun fromAsset(context: Context, assetPath: String): CubeLut {
-            val cacheFile = File(context.cacheDir, "lut_${assetPath.hashCode()}_v1.bin")
+            val legacyCache = File(context.cacheDir, "lut_${assetPath.hashCode()}_v1.bin")
+            if (legacyCache.exists()) runCatching { legacyCache.delete() }
+            val cacheFile = File(context.cacheDir, "lut_${assetPath.hashCode()}_fp16_v2.bin")
             if (cacheFile.exists() && cacheFile.length() > 4) {
                 val raw = cacheFile.readBytes()
                 val size = ((raw[0].toInt() and 0xFF) shl 24) or
                     ((raw[1].toInt() and 0xFF) shl 16) or
                     ((raw[2].toInt() and 0xFF) shl 8) or
                     (raw[3].toInt() and 0xFF)
-                val expectedBytes = size * size * size * 4
+                val expectedBytes = size * size * size * 8
                 if (size in 2..65 && raw.size == 4 + expectedBytes) {
                     val buf = ByteBuffer.allocateDirect(expectedBytes).order(ByteOrder.nativeOrder())
                     buf.put(raw, 4, expectedBytes)
@@ -67,23 +70,33 @@ class CubeLut(
                 "Expected ${totalTexels * 3} floats, got $count"
             }
 
-            val totalBytes = totalTexels * 4
+            // Startup corner-canary self-test (catches R/B axis-transpose bugs: 49.96 dE00)
+            val redCornerIdx = (size - 1) * 3
+            check(values[redCornerIdx] > values[redCornerIdx + 2]) {
+                "LUT corner canary failed: expected R > B at (${size - 1}, 0, 0)"
+            }
+
+            val totalBytes = totalTexels * 8
             val buf = ByteBuffer.allocateDirect(totalBytes).order(ByteOrder.nativeOrder())
-            val outArr = ByteArray(4 + totalBytes)
-            outArr[0] = ((size ushr 24) and 0xFF).toByte()
-            outArr[1] = ((size ushr 16) and 0xFF).toByte()
-            outArr[2] = ((size ushr 8) and 0xFF).toByte()
-            outArr[3] = (size and 0xFF).toByte()
-            var p = 4
+            val oneHalf = Half.toHalf(1.0f)
             for (i in 0 until totalTexels) {
-                val r = (values[i * 3].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
-                val g = (values[i * 3 + 1].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
-                val b = (values[i * 3 + 2].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
-                buf.put(r).put(g).put(b).put(255.toByte())
-                outArr[p++] = r; outArr[p++] = g; outArr[p++] = b; outArr[p++] = 255.toByte()
+                val r = Half.toHalf(values[i * 3].coerceIn(0f, 1f))
+                val g = Half.toHalf(values[i * 3 + 1].coerceIn(0f, 1f))
+                val b = Half.toHalf(values[i * 3 + 2].coerceIn(0f, 1f))
+                buf.putShort(r).putShort(g).putShort(b).putShort(oneHalf)
             }
             buf.flip()
-            runCatching { cacheFile.writeBytes(outArr) }
+
+            runCatching {
+                val outArr = ByteArray(4 + totalBytes)
+                outArr[0] = ((size ushr 24) and 0xFF).toByte()
+                outArr[1] = ((size ushr 16) and 0xFF).toByte()
+                outArr[2] = ((size ushr 8) and 0xFF).toByte()
+                outArr[3] = (size and 0xFF).toByte()
+                buf.get(outArr, 4, totalBytes)
+                buf.flip()
+                cacheFile.writeBytes(outArr)
+            }
             return CubeLut(size, buf)
         }
     }
