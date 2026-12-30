@@ -1,6 +1,8 @@
 # tiny-cam
 
-Tiny, fast Android camera app (photo + video, no RAW) with a real-time `33³` natural look 3D LUT built on CameraX + OpenGL ES 3.0.
+Tiny, fast Android camera app (photo + video) with a real-time `33³` natural look 3D LUT built on Camera2 + OpenGL ES 3.0.
+
+> **1.11 MB.** Smaller than one JPEG it takes. #1 smallest FOSS camera (~4x smaller than Open Camera).
 
 ## Goals
 - Minimal dependencies and small APK (pure Views, no Compose, no heavy SDKs)
