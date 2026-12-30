@@ -19,6 +19,8 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
@@ -75,6 +77,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var focusRing: View
     private lateinit var zoomSeek: SeekBar
     private lateinit var zoomBadge: TextView
+    private lateinit var lensToggle: TextView
     private lateinit var flashToggle: ImageView
     private lateinit var focusToggle: TextView
     private lateinit var focusBar: View
@@ -120,6 +123,12 @@ class MainActivity : AppCompatActivity() {
     // Shared UI/Camera volatile state
     @Volatile private var isActivityResumed = false
     @Volatile private var activeLensFacing = CameraCharacteristics.LENS_FACING_BACK
+    @Volatile private var useUltraWide = false
+    private var mainBackCameraId: String? = null
+    private var ultraWideCameraId: String? = null
+    private var ultraWideLogicalId: String? = null
+    private var ultraWideLabel = "0.6x"
+    private var activePhysicalCameraId: String? = null
     @Volatile private var isVideoMode = false
     @Volatile private var lockDaylightWb = false
     @Volatile private var flashMode = FLASH_OFF
@@ -273,6 +282,7 @@ class MainActivity : AppCompatActivity() {
         focusRing = findViewById(R.id.focusRing)
         zoomSeek = findViewById(R.id.zoomSeek)
         zoomBadge = findViewById(R.id.zoomBadge)
+        lensToggle = findViewById(R.id.lensToggle)
         flashToggle = findViewById(R.id.flashToggle)
         focusToggle = findViewById(R.id.focusToggle)
         focusBar = findViewById(R.id.focusBar)
@@ -353,9 +363,26 @@ class MainActivity : AppCompatActivity() {
             zoomRatio = 1.0f
             lastZoomHalfTick = 2
             zoomSeek.progress = 0
-            zoomBadge.text = "1.0x"
+            zoomBadge.text = if (useUltraWide) ultraWideLabel else "1.0x"
             scheduleRepeatingUpdate()
         }
+
+        lensToggle.setOnClickListener {
+            if (recState != RecState.IDLE || ultraWideCameraId == null) return@setOnClickListener
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            activeLensFacing = CameraCharacteristics.LENS_FACING_BACK
+            useUltraWide = !useUltraWide
+            zoomRatio = 1.0f
+            lastZoomHalfTick = 2
+            zoomSeek.progress = 0
+            updateLensToggleUi()
+            val h = cameraHandler ?: return@setOnClickListener
+            h.post {
+                closeCameraOnCameraThread()
+                openCameraOnCameraThread()
+            }
+        }
+        discoverBackLenses()
 
         flashToggle.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -468,10 +495,12 @@ class MainActivity : AppCompatActivity() {
             if (recState != RecState.IDLE) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             activeLensFacing = if (activeLensFacing == CameraCharacteristics.LENS_FACING_BACK) {
+                useUltraWide = false
                 CameraCharacteristics.LENS_FACING_FRONT
             } else {
                 CameraCharacteristics.LENS_FACING_BACK
             }
+            updateLensToggleUi()
             val h = cameraHandler ?: return@setOnClickListener
             h.post {
                 closeCameraOnCameraThread()
@@ -743,11 +772,13 @@ class MainActivity : AppCompatActivity() {
         val handler = cameraHandler ?: return
         isOpeningCamera = true
 
-        val cameraId = findCameraId(activeLensFacing) ?: run {
+        val (cameraId, physId) = resolveTargetCamera() ?: run {
             isOpeningCamera = false
             return
         }
-        val chars = cameraManager.getCameraCharacteristics(cameraId)
+        activePhysicalCameraId = physId
+        val chars = cameraManager.getCameraCharacteristics(physId ?: cameraId)
+        Log.i(TAG, "Opening cameraId=$cameraId physicalId=${physId ?: "none"} ultraWide=$useUltraWide")
         cameraCharacteristics = chars
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         minFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
@@ -772,7 +803,8 @@ class MainActivity : AppCompatActivity() {
             updateFocusBadge(0f)
             updateFocusUi()
             zoomSeek.progress = 0
-            zoomBadge.text = "1.0x"
+            zoomBadge.text = if (useUltraWide) ultraWideLabel else "1.0x"
+            updateLensToggleUi()
             flashToggle.visibility = if (hasFlash) View.VISIBLE else View.GONE
             if (!hasFlash) flashMode = FLASH_OFF
             updateFlashLabel()
@@ -863,29 +895,44 @@ class MainActivity : AppCompatActivity() {
         }
         previewRequestBuilder = builder
 
-        @Suppress("DEPRECATION")
-        device.createCaptureSession(
-            listOf(inSurface, reader.surface),
-            object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    if (!isActivityResumed || cameraDevice == null) {
-                        runCatching { session.close() }
-                        return
-                    }
-                    captureSession = session
-                    updateRepeatingRequestOnCameraThread()
+        val sessionCallback = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (!isActivityResumed || cameraDevice == null) {
+                    runCatching { session.close() }
+                    return
                 }
+                captureSession = session
+                updateRepeatingRequestOnCameraThread()
+            }
 
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    Log.e(TAG, "CaptureSession configure failed for ${streamSize.width}x${streamSize.height}")
-                }
-            },
-            handler
-        )
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                Log.e(TAG, "CaptureSession configure failed for ${streamSize.width}x${streamSize.height} phys=$activePhysicalCameraId")
+            }
+        }
+
+        val physId = activePhysicalCameraId
+        if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val outConfigs = listOf(
+                OutputConfiguration(inSurface).apply { setPhysicalCameraId(physId) },
+                OutputConfiguration(reader.surface).apply { setPhysicalCameraId(physId) }
+            )
+            val sessionConfig = SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                outConfigs,
+                { r -> handler.post(r) },
+                sessionCallback
+            )
+            device.createCaptureSession(sessionConfig)
+        } else {
+            @Suppress("DEPRECATION")
+            device.createCaptureSession(listOf(inSurface, reader.surface), sessionCallback, handler)
+        }
     }
 
     private fun applyCommonParams(builder: CaptureRequest.Builder) {
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
+        builder.set(CaptureRequest.CONTROL_EFFECT_MODE, CaptureRequest.CONTROL_EFFECT_MODE_OFF)
         if (isManualFocus && minFocusDistance > 0f) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, manualFocusDistance.coerceIn(0f, minFocusDistance))
@@ -911,8 +958,12 @@ class MainActivity : AppCompatActivity() {
             if (lockDaylightWb) CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
             else CaptureRequest.CONTROL_AWB_MODE_AUTO
         )
-        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+
+        // Note: Custom TONEMAP_MODE_CONTRAST_CURVE crashes MediaTek libcam.isptuning.so
+        // (stack overflow in GgmMgr::array_to_GMA) on mt6781/vivo V2116, so keep default ISP curve.
+        lutProcessor?.setBoundedLogInput(false)
 
         // Lock CFR 30fps in Video mode for clean DaVinci Resolve timelines
         if (isVideoMode && fixedVideoFpsRange != null) {
@@ -1325,6 +1376,84 @@ class MainActivity : AppCompatActivity() {
         pendingRawResults.clear()
     }
 
+    private fun discoverBackLenses() {
+        runCatching {
+            val ids = cameraManager.cameraIdList
+            data class LensInfo(val id: String, val logicalParent: String?, val fovMetric: Float)
+            val candidates = ArrayList<LensInfo>()
+
+            fun inspect(id: String, logicalParent: String?) {
+                if (candidates.any { it.id == id && it.logicalParent == logicalParent }) return
+                val c = cameraManager.getCameraCharacteristics(id)
+                val facing = c.get(CameraCharacteristics.LENS_FACING)
+                if (facing != CameraCharacteristics.LENS_FACING_BACK) return
+                val fl = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return
+                val size = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return
+                if (size.width <= 0f || fl <= 0f) return
+                candidates.add(LensInfo(id, logicalParent, fl / size.width))
+            }
+
+            // 1. Standard public cameraIdList + logical multi-cam physical IDs
+            for (id in ids) {
+                runCatching { inspect(id, null) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val c = runCatching { cameraManager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+                    val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                    if (caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) {
+                        for (pid in c.physicalCameraIds) {
+                            runCatching { inspect(pid, id) }
+                        }
+                    }
+                }
+            }
+
+            // 2. Also probe hidden numeric IDs (many vivo/MediaTek HALs omit ultrawide from cameraIdList)
+            for (i in 0..5) {
+                val hid = i.toString()
+                if (candidates.none { it.id == hid }) {
+                    runCatching { inspect(hid, null) }
+                }
+            }
+
+            val main = candidates.firstOrNull { it.id == "0" } ?: candidates.firstOrNull { it.logicalParent == null } ?: return
+            mainBackCameraId = main.id
+            val widest = candidates
+                .filter { it.id != main.id && it.fovMetric < main.fovMetric * 0.80f }
+                .minByOrNull { it.fovMetric }
+            if (widest != null) {
+                ultraWideCameraId = widest.id
+                ultraWideLogicalId = widest.logicalParent
+                val ratio = (widest.fovMetric / main.fovMetric).coerceIn(0.4f, 0.9f)
+                ultraWideLabel = String.format(Locale.US, "%.1fx", ratio)
+                Log.i(TAG, "Ultrawide detected: id=${widest.id} parent=${widest.logicalParent ?: "direct"} label=$ultraWideLabel")
+            }
+            updateLensToggleUi()
+        }.onFailure {
+            Log.w(TAG, "discoverBackLenses failed", it)
+        }
+    }
+
+    private fun resolveTargetCamera(): Pair<String, String?>? {
+        if (activeLensFacing == CameraCharacteristics.LENS_FACING_BACK && useUltraWide) {
+            val uwId = ultraWideCameraId
+            if (uwId != null) {
+                val parent = ultraWideLogicalId
+                return if (parent != null) Pair(parent, uwId) else Pair(uwId, null)
+            }
+        }
+        val fallback = findCameraId(activeLensFacing) ?: return null
+        return Pair(fallback, null)
+    }
+
+    private fun updateLensToggleUi() {
+        val show = activeLensFacing == CameraCharacteristics.LENS_FACING_BACK && ultraWideCameraId != null
+        lensToggle.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            lensToggle.text = if (useUltraWide) "1x" else ultraWideLabel
+            lensToggle.setTextColor(if (useUltraWide) 0xFFFFD60A.toInt() else 0xFFFFFFFF.toInt())
+        }
+    }
+
     private fun findCameraId(facing: Int): String? {
         return cameraManager.cameraIdList.firstOrNull { id ->
             cameraManager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == facing
@@ -1427,7 +1556,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showZoomBadge(ratio: Float) {
-        zoomBadge.text = String.format(Locale.US, "%.1fx", ratio)
+        zoomBadge.text = if (useUltraWide && ratio <= 1.02f) ultraWideLabel else String.format(Locale.US, "%.1fx", ratio)
     }
 
     private fun updateFocusBadge(diopters: Float) {

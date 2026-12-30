@@ -463,17 +463,6 @@ uniform vec2 uToneParams;
 
 out vec4 fragColor;
 
-float fetchLin(ivec2 p, float blNorm) {
-    ivec2 c = clamp(p, ivec2(0), uRawSize - ivec2(1));
-    uint raw = texelFetch(uRawTex, c, 0).r;
-    return max(0.0, float(raw) * uInvRange - blNorm);
-}
-
-float blFor(int px, int py) {
-    int idx = (py & 1) * 2 + (px & 1);
-    return (idx == 0) ? uBlackLevel.x : ((idx == 1) ? uBlackLevel.y : ((idx == 2) ? uBlackLevel.z : uBlackLevel.w));
-}
-
 int cfaKind(int x, int y) {
     int p = (y & 1) * 2 + (x & 1);
     // 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR  -> return 0=R, 1=G, 2=B
@@ -481,6 +470,23 @@ int cfaKind(int x, int y) {
     if (uCfa == 3) return (p == 0) ? 2 : ((p == 3) ? 0 : 1);
     if (uCfa == 1) return (p == 1) ? 0 : ((p == 2) ? 2 : 1);
     return (p == 1) ? 2 : ((p == 2) ? 0 : 1);
+}
+
+float fetchLin(ivec2 p, float blNorm) {
+    ivec2 c = clamp(p, ivec2(0), uRawSize - ivec2(1));
+    uint raw = texelFetch(uRawTex, c, 0).r;
+    float lin = max(0.0, float(raw) * uInvRange - blNorm);
+    // Apply Camera2 Lens Shading Correction strictly in linear Bayer domain prior to demosaic
+    vec2 lscUv = (vec2(c) + 0.5) / vec2(uRawSize);
+    vec3 lscRgb = vec3(1.0) + texture(uLscTex, lscUv).rgb * 2.0;
+    int ch = cfaKind(c.x, c.y);
+    float gain = (ch == 0) ? lscRgb.r : ((ch == 2) ? lscRgb.b : lscRgb.g);
+    return lin * gain;
+}
+
+float blFor(int px, int py) {
+    int idx = (py & 1) * 2 + (px & 1);
+    return (idx == 0) ? uBlackLevel.x : ((idx == 1) ? uBlackLevel.y : ((idx == 2) ? uBlackLevel.z : uBlackLevel.w));
 }
 
 void main() {
@@ -546,11 +552,7 @@ void main() {
         rgb.b = mix(rgb.b, min(rgb.b, rgb.g), gClip);
     }
 
-    // Camera2 Lens Shading Correction (75% damped, [1.0..3.0] decoded from RGBA8)
-    vec2 lscUv = (vec2(p) + 0.5) / vec2(uRawSize);
-    vec3 lscGain = vec3(1.0) + texture(uLscTex, lscUv).rgb * 2.0;
-    rgb *= lscGain;
-
+    // Camera2 Lens Shading Correction already applied in linear Bayer domain inside fetchLin()
     rgb = uCcm * rgb;
 
     // v5.1 cam16_opendrt (70-iteration certified, zero inverted simplices)
@@ -576,9 +578,11 @@ void main() {
     float meanP = dot(u2 * u2 * u2, vec3(1.0 / 3.0));
     float nP = maxC * ((meanP > 0.0) ? pow(meanP, 1.0 / 6.0) : 0.0);
 
-    // Stage 3: Bounded white-normalized v5.1 Michaelis-Menten tonescale (contrast=1.18, mid_in=0.18, mid_out=0.20)
-    float npC = (nP > 0.0) ? pow(nP, 1.18) : 0.0;
-    float tN = min(1.0, uToneParams.y * npC / (npC + uToneParams.x));
+    // Stage 3: Exact two-point white-normalized Michaelis-Menten tonescale (uToneParams = vec2(m, s), p=1.40)
+    float npClamped = max(nP, 0.0);
+    float tN = (npClamped > 0.0)
+        ? min(1.0, uToneParams.x * pow(npClamped / (npClamped + uToneParams.y), 1.40))
+        : 0.0;
 
     // Stage 4: Highlight-weighted convex Abney counter-matrix + Hunt sat + cubic bleach
     vec3 rRel = (nP > 1e-7) ? (rgb / max(nP, 1e-7)) : vec3(1.0);
@@ -612,24 +616,31 @@ void main() {
     }
     disp = clamp(disp, 0.0, 1.0);
 
-    // Optical veiling-flare toe (fl=0.010, C-inf smooth, removes milky phone-lens haze)
-    disp = (disp * disp) / (disp + vec3(0.010)) * 1.010;
+    // Stage 6a: Bartleson-Breneman surround gamma (1.18) BEFORE optical veiling flare
+    disp = pow(max(disp, vec3(0.0)), vec3(1.18));
+
+    // Stage 6b: Achromatic optical veiling-flare toe (fl=0.010, preserves RGB ratios, prevents shadow chroma noise)
+    float fLum = max(disp.r, max(disp.g, disp.b));
+    if (fLum > 1e-7) {
+        float fOut = (fLum * fLum) / (fLum + 0.010) * 1.010;
+        disp *= (fOut / fLum);
+    } else {
+        disp = vec3(0.0);
+    }
     disp = clamp(disp, 0.0, 1.0);
 
-    // Stage 6 combined: surround_gamma = 1.18 (v5.1 CAM16 Dim optimum) + sRGB OETF (1.18 / 2.4 = 0.4916667)
-    vec3 srgb = 1.055 * pow(max(disp, vec3(1e-7)), vec3(0.4916667)) - 0.055;
-    if (min(disp.r, min(disp.g, disp.b)) < 0.0075452) {
-        vec3 lo = 12.92 * pow(max(disp, vec3(1e-7)), vec3(1.18)) * step(vec3(1e-7), disp);
-        srgb = mix(lo, srgb, step(vec3(0.0075452), disp));
-    }
+    // Stage 6c: Piecewise sRGB OETF
+    vec3 srgbLo = 12.92 * disp;
+    vec3 srgbHi = 1.055 * pow(max(disp, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    vec3 srgb = mix(srgbLo, srgbHi, greaterThan(disp, vec3(0.0031308)));
     fragColor = vec4(clamp(srgb, 0.0, 1.0), 1.0);
 }
 """
 
-        // Fast 4-tap bilinear mediump chroma-only YCbCr denoise: removes purple/green Bayer confetti
+        // Fast 4-tap bilinear highp chroma-only YCbCr denoise: removes purple/green Bayer confetti
         // while keeping Y (luminance detail & fine edges) 100% untouched for natural monochrome grain.
         private const val FS_CHROMA_DENOISE = """#version 300 es
-precision mediump float;
+precision highp float;
 uniform sampler2D uTex;
 uniform highp vec2 uInvSize;
 out vec4 fragColor;

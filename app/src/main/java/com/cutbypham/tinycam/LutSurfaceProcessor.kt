@@ -50,6 +50,13 @@ class LutSurfaceProcessor(
     private var activeProgram = 0
     private var pTexMatrixLoc = -1
     private var rTexMatrixLoc = -1
+    private var pBoundedLogLoc = -1
+    private var rBoundedLogLoc = -1
+    private var rFrameIdxLoc = -1
+    @Volatile
+    private var boundedLogInput: Boolean = false
+    private var loggedDataSpace = false
+    private var recordFrameIdx = 0L
 
     private var cameraTexId = 0
     private var lutTexId = 0
@@ -72,6 +79,10 @@ class LutSurfaceProcessor(
         // Non-blocking: glHandler is a single FIFO thread, so subsequent calls
         // execute strictly after initGl().
         glHandler.post { initGl() }
+    }
+
+    fun setBoundedLogInput(enabled: Boolean) {
+        boundedLogInput = enabled
     }
 
     /** Creates or reconfigures the camera input Surface at the given resolution. */
@@ -245,6 +256,9 @@ class LutSurfaceProcessor(
         recordProgram = linkProgram(LutShaders.VERTEX_SHADER, LutShaders.FRAGMENT_SHADER_RECORD)
         pTexMatrixLoc = GLES30.glGetUniformLocation(previewProgram, "uTexMatrix")
         rTexMatrixLoc = GLES30.glGetUniformLocation(recordProgram, "uTexMatrix")
+        pBoundedLogLoc = GLES30.glGetUniformLocation(previewProgram, "uBoundedLogInput")
+        rBoundedLogLoc = GLES30.glGetUniformLocation(recordProgram, "uBoundedLogInput")
+        rFrameIdxLoc = GLES30.glGetUniformLocation(recordProgram, "uFrameIdx")
 
         val lutSize = (loadedLut?.size ?: 2).toFloat()
         val lutEnabledF = if (lutEnabled) 1f else 0f
@@ -342,11 +356,19 @@ class LutSurfaceProcessor(
         // Ensure texture unit 0 is active so updateTexImage() never clobbers unit 1 (3D LUT)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         st.updateTexImage()
+        if (!loggedDataSpace && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            loggedDataSpace = true
+            runCatching {
+                Log.i(TAG, "SurfaceTexture DataSpace = 0x${Integer.toHexString(st.dataSpace)}")
+            }
+        }
         st.getTransformMatrix(rawTexMatrix)
         val ts = st.timestamp
+        val logFlag = if (boundedLogInput) 1f else 0f
 
-        drawTo(previewEglSurface, previewWidth, previewHeight, ts, previewProgram, pTexMatrixLoc)
-        drawTo(recordingEglSurface, recordingWidth, recordingHeight, ts, recordProgram, rTexMatrixLoc)
+        drawTo(previewEglSurface, previewWidth, previewHeight, ts, previewProgram, pTexMatrixLoc, pBoundedLogLoc, logFlag, -1, 0f)
+        val fIdx = (recordFrameIdx++ % 1024L).toFloat()
+        drawTo(recordingEglSurface, recordingWidth, recordingHeight, ts, recordProgram, rTexMatrixLoc, rBoundedLogLoc, logFlag, rFrameIdxLoc, fIdx)
     }
 
     private fun drawTo(
@@ -355,7 +377,11 @@ class LutSurfaceProcessor(
         h: Int,
         timestampNs: Long,
         prog: Int,
-        texMatrixLoc: Int
+        texMatrixLoc: Int,
+        boundedLogLoc: Int,
+        boundedLogVal: Float,
+        frameIdxLoc: Int,
+        frameIdxVal: Float
     ) {
         if (eglSurf === EGL14.EGL_NO_SURFACE || w <= 0 || h <= 0) return
         if (currentEglSurface !== eglSurf) {
@@ -371,6 +397,8 @@ class LutSurfaceProcessor(
             activeProgram = prog
         }
         GLES30.glUniformMatrix4fv(texMatrixLoc, 1, false, rawTexMatrix, 0)
+        if (boundedLogLoc >= 0) GLES30.glUniform1f(boundedLogLoc, boundedLogVal)
+        if (frameIdxLoc >= 0) GLES30.glUniform1f(frameIdxLoc, frameIdxVal)
         GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
 
         EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurf, timestampNs)

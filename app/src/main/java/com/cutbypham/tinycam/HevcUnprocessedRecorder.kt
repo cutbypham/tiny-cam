@@ -265,7 +265,8 @@ class HevcUnprocessedRecorder(
                     emptyDrainsAfterStop = 0
                     synchronized(muxerLock) {
                         if (videoTrackIndex < 0) {
-                            videoTrackIndex = muxer?.addTrack(codec.outputFormat) ?: -1
+                            val outFmt = backfillColrFormat(codec.outputFormat)
+                            videoTrackIndex = muxer?.addTrack(outFmt) ?: -1
                             tryStartMuxerLocked()
                         }
                     }
@@ -376,6 +377,32 @@ class HevcUnprocessedRecorder(
             .edit()
             .putFloat(PREF_CALIBRATED_GAIN, blended)
             .apply()
+    }
+
+    private fun backfillColrFormat(fmt: MediaFormat): MediaFormat {
+        // c2.mtk.hevc.encoder can return 0/missing color keys, causing MPEG4Writer to omit colr (nclx).
+        if (!fmt.containsKey(MediaFormat.KEY_COLOR_STANDARD) ||
+            fmt.getInteger(MediaFormat.KEY_COLOR_STANDARD) == 0
+        ) {
+            fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+        }
+        if (!fmt.containsKey(MediaFormat.KEY_COLOR_TRANSFER) ||
+            fmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER) == 0
+        ) {
+            fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+        }
+        if (!fmt.containsKey(MediaFormat.KEY_COLOR_RANGE) ||
+            fmt.getInteger(MediaFormat.KEY_COLOR_RANGE) == 0
+        ) {
+            fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+        }
+        Log.i(
+            TAG,
+            "Muxer colr keys: std=${fmt.getInteger(MediaFormat.KEY_COLOR_STANDARD)} " +
+                "tr=${fmt.getInteger(MediaFormat.KEY_COLOR_TRANSFER)} " +
+                "rng=${fmt.getInteger(MediaFormat.KEY_COLOR_RANGE)}"
+        )
+        return fmt
     }
 
     private fun clampGain(g: Float): Float = g.coerceIn(MIN_GAIN, MAX_GAIN)

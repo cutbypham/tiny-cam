@@ -176,7 +176,22 @@
             android:background="@drawable/bg_mode_pill"
             android:gravity="center_vertical"
             android:orientation="horizontal"
-            android:paddingHorizontal="12dp">
+            android:paddingHorizontal="10dp">
+
+            <TextView
+                android:id="@+id/lensToggle"
+                android:layout_width="wrap_content"
+                android:layout_height="26dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_mode_pill"
+                android:gravity="center"
+                android:minWidth="36dp"
+                android:paddingHorizontal="8dp"
+                android:text="0.6x"
+                android:textColor="#FFFFFF"
+                android:textSize="11sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
 
             <TextView
                 android:id="@+id/zoomBadge"

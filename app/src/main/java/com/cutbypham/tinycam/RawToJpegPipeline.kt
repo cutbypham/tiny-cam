@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.params.RggbChannelVector
+import android.media.ExifInterface
 import android.media.Image
 import android.media.MediaScannerConnection
 import android.os.Build
@@ -202,19 +203,52 @@ class RawToJpegPipeline(
         }
         Log.i(TAG, "RAW meta: ${width}x$height cfa=$cfa wl=$whiteLevel bl=${bl.joinToString("/")} dynBl=${dynBl?.joinToString("/")}")
 
-        val wb = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
-        val wbR = wb?.red ?: 1.8f
-        val wbG = ((wb?.greenEven ?: 1.0f) + (wb?.greenOdd ?: 1.0f)) * 0.5f
-        val wbB = wb?.blue ?: 1.6f
-
-        val ccm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
-        val ccmVals = FloatArray(9) { 0f }
-        if (ccm != null) {
-            for (row in 0..2) for (col in 0..2) {
-                ccmVals[row * 3 + col] = ccm.getElement(col, row).toFloat()
+        val neutralPt = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
+        val cameraNeutral = if (neutralPt != null && neutralPt.size >= 3) {
+            FloatArray(3) { i ->
+                val el = neutralPt[i]
+                if (el.denominator == 0) 1f else (el.numerator.toFloat() / el.denominator.toFloat()).coerceAtLeast(1e-4f)
             }
         } else {
-            ccmVals[0] = 1f; ccmVals[4] = 1f; ccmVals[8] = 1f
+            null
+        }
+
+        val fmResult = if (cameraNeutral != null) {
+            DngColorMath.buildForwardMatrixToRec709(characteristics, cameraNeutral)
+        } else {
+            null
+        }
+
+        val wb = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+        val wbR: Float
+        val wbG: Float
+        val wbB: Float
+        if (cameraNeutral != null) {
+            // Canonical AsShotNeutral -> gains = 1 / neutral normalized to G=1
+            wbR = cameraNeutral[1] / cameraNeutral[0]
+            wbG = 1.0f
+            wbB = cameraNeutral[1] / cameraNeutral[2]
+        } else {
+            wbR = wb?.red ?: 1.8f
+            wbG = ((wb?.greenEven ?: 1.0f) + (wb?.greenOdd ?: 1.0f)) * 0.5f
+            wbB = wb?.blue ?: 1.6f
+        }
+
+        val ccmVals: FloatArray
+        if (fmResult != null) {
+            ccmVals = fmResult.first
+            Log.i(TAG, "Color matrix: DNG ForwardMatrix1/2 -> ICC Rec.709 (CCT=${fmResult.second.toInt()}K)")
+        } else {
+            val ccm = result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+            ccmVals = FloatArray(9) { 0f }
+            if (ccm != null) {
+                for (row in 0..2) for (col in 0..2) {
+                    ccmVals[row * 3 + col] = ccm.getElement(col, row).toFloat()
+                }
+            } else {
+                ccmVals[0] = 1f; ccmVals[4] = 1f; ccmVals[8] = 1f
+            }
+            Log.i(TAG, "Color matrix: HAL COLOR_CORRECTION_TRANSFORM fallback")
         }
 
         val postRawBoost = ((result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100) / 100f)
@@ -511,11 +545,14 @@ class RawToJpegPipeline(
         val s8CalR = if (blIsZero && ccm[4] > 1.2f) 1.04f else 1.0f
         val s8CalB = if (blIsZero && ccm[4] > 1.2f) 1.08f else 1.0f
 
-        val wNorm = (evGain * 1.02f).coerceIn(1.40f, 2.40f).toDouble()
-        val wc = Math.pow(wNorm, 1.18)
-        val mc = Math.pow(0.18, 1.18)
-        val toneK = ((mc * wc * (1.0 - 0.20)) / maxOf(0.20 * wc - mc, 1e-4)).toFloat()
-        val toneS = ((wc + toneK) / wc).toFloat()
+        val (toneM, toneS) = DngColorMath.solveTwoPointMichaelisMenten(
+            x0 = 0.18,
+            y0 = 0.15,
+            x1 = 1.0,
+            y1 = 1.0,
+            p = 1.40,
+            fl = 0.010
+        )
 
         return gpuDev.develop(
             rawBuf = rawBuf,
@@ -530,7 +567,7 @@ class RawToJpegPipeline(
             ccm = ccm,
             rotationDegrees = rotationDegrees,
             zoomRatio = zoomRatio,
-            toneK = toneK,
+            toneK = toneM,
             toneS = toneS,
             lscBytes = lscBytes,
             lscW = lscW,
@@ -556,6 +593,16 @@ class RawToJpegPipeline(
                         finalBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
                     }
                 }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    runCatching {
+                        context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                            ExifInterface(pfd.fileDescriptor).apply {
+                                setAttribute(ExifInterface.TAG_COLOR_SPACE, "1")
+                                saveAttributes()
+                            }
+                        }
+                    }
+                }
                 val done = ContentValues().apply {
                     put(MediaStore.Images.Media.IS_PENDING, 0)
                 }
@@ -570,6 +617,12 @@ class RawToJpegPipeline(
             val outFile = File(dir, name)
             BufferedOutputStream(outFile.outputStream(), 256 * 1024).use { out ->
                 finalBmp.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            }
+            runCatching {
+                ExifInterface(outFile.absolutePath).apply {
+                    setAttribute(ExifInterface.TAG_COLOR_SPACE, "1")
+                    saveAttributes()
+                }
             }
             MediaScannerConnection.scanFile(
                 context,
