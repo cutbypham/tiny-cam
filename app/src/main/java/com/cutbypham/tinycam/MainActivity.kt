@@ -42,6 +42,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.widget.ImageView
@@ -63,6 +64,7 @@ import kotlin.math.abs
 class MainActivity : AppCompatActivity() {
 
     private enum class RecState { IDLE, STARTING, RECORDING, STOPPING }
+    private enum class FlashState { IDLE, WAITING_PRECAPTURE_START, WAITING_PRECAPTURE_DONE, WAITING_STILL_COMPLETE }
 
     private lateinit var rootContainer: View
     private lateinit var viewfinderFrame: View
@@ -117,8 +119,8 @@ class MainActivity : AppCompatActivity() {
     private var tapFocusActive = false
     private var tapFocusWaitingLock = false
     private var tapFocusRect: MeteringRectangle? = null
-    private var flashPrecapturePending = false
-    private var flashPrecaptureSawActive = false
+    private var flashState = FlashState.IDLE
+    private var flashTriggerFrameNumber: Long = -1L
 
     // Shared UI/Camera volatile state
     @Volatile private var isActivityResumed = false
@@ -174,9 +176,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
     private val flashPrecaptureTimeoutRunnable = Runnable {
-        if (flashPrecapturePending) {
-            flashPrecapturePending = false
+        if (flashState == FlashState.WAITING_PRECAPTURE_START || flashState == FlashState.WAITING_PRECAPTURE_DONE) {
+            Log.w(TAG, "FlashPrecapture: timeout in state=$flashState, firing still capture")
             fireFlashStillCaptureOnCameraThread()
+        }
+    }
+    private val flashStillWatchdogRunnable = Runnable {
+        if (flashState == FlashState.WAITING_STILL_COMPLETE) {
+            Log.w(TAG, "FlashStillWatchdog: timed out waiting for still callback, resetting")
+            finishFlashCaptureOnCameraThread()
         }
     }
     private val holdRecordRunnable = Runnable {
@@ -228,22 +236,29 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            if (flashPrecapturePending) {
-                val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
-                if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
-                    flashPrecaptureSawActive = true
-                }
-                if (aeState == null ||
-                    aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED ||
-                    (flashPrecaptureSawActive && (
-                        aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
-                            aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
-                        ))
-                ) {
-                    flashPrecapturePending = false
-                    flashPrecaptureSawActive = false
-                    cameraHandler?.removeCallbacks(flashPrecaptureTimeoutRunnable)
-                    fireFlashStillCaptureOnCameraThread()
+            if (flashState == FlashState.WAITING_PRECAPTURE_START || flashState == FlashState.WAITING_PRECAPTURE_DONE) {
+                if (flashTriggerFrameNumber < 0L || result.frameNumber >= flashTriggerFrameNumber) {
+                    val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+                    if (flashState == FlashState.WAITING_PRECAPTURE_START) {
+                        if (aeState == CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+                            flashState = FlashState.WAITING_PRECAPTURE_DONE
+                            Log.i(TAG, "FlashPrecapture: entered PRECAPTURE frame=${result.frameNumber}")
+                        } else if (flashTriggerFrameNumber >= 0L &&
+                            result.frameNumber >= flashTriggerFrameNumber + 8 &&
+                            (aeState == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                                aeState == CaptureResult.CONTROL_AE_STATE_LOCKED)
+                        ) {
+                            Log.i(TAG, "FlashPrecapture: converged without PRECAPTURE state frame=${result.frameNumber} ae=$aeState")
+                            cameraHandler?.removeCallbacks(flashPrecaptureTimeoutRunnable)
+                            fireFlashStillCaptureOnCameraThread()
+                        }
+                    } else if (flashState == FlashState.WAITING_PRECAPTURE_DONE) {
+                        if (aeState == null || aeState != CaptureResult.CONTROL_AE_STATE_PRECAPTURE) {
+                            Log.i(TAG, "FlashPrecapture: done frame=${result.frameNumber} ae=$aeState")
+                            cameraHandler?.removeCallbacks(flashPrecaptureTimeoutRunnable)
+                            fireFlashStillCaptureOnCameraThread()
+                        }
+                    }
                 }
             }
         }
@@ -266,6 +281,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
 
         cameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -344,7 +360,7 @@ class MainActivity : AppCompatActivity() {
                 qrScanner?.pauseFor(1200L)
                 val next = 1.0f + (maxZoomRatio - 1.0f) * (progress / SEEK_MAX)
                 zoomRatio = next
-                zoomBadge.text = String.format(Locale.US, "%.1fx", next)
+                showZoomBadge(next)
                 val halfStep = (next * 2f).toInt()
                 if (halfStep != lastZoomHalfTick) {
                     lastZoomHalfTick = halfStep
@@ -386,7 +402,11 @@ class MainActivity : AppCompatActivity() {
 
         flashToggle.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            flashMode = (flashMode + 1) % 3
+            flashMode = if (isVideoMode) {
+                if (flashMode == FLASH_TORCH) FLASH_OFF else FLASH_TORCH
+            } else {
+                (flashMode + 1) % 3
+            }
             updateFlashLabel()
             scheduleRepeatingUpdate()
         }
@@ -479,6 +499,10 @@ class MainActivity : AppCompatActivity() {
             if (recState != RecState.IDLE || isVideoMode) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             isVideoMode = true
+            if (flashMode == FLASH_ON) {
+                flashMode = FLASH_OFF
+                updateFlashLabel()
+            }
             qrPill.visibility = View.GONE
             updateModePill()
             updateShutterStyle(recording = false)
@@ -700,6 +724,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         isActivityResumed = false
+        if (flashMode == FLASH_TORCH) {
+            flashMode = FLASH_OFF
+            updateFlashLabel()
+        }
+        uiHandler.removeCallbacksAndMessages(null)
         qrScanner?.stop()
         orientationListener?.disable()
         stopVideoRecording()
@@ -787,7 +816,8 @@ class MainActivity : AppCompatActivity() {
         tapFocusActive = false
         tapFocusWaitingLock = false
         tapFocusRect = null
-        flashPrecapturePending = false
+        flashState = FlashState.IDLE
+        flashTriggerFrameNumber = -1L
 
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
         fixedVideoFpsRange = fpsRanges?.firstOrNull { it.lower == 30 && it.upper == 30 }
@@ -1112,24 +1142,40 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun takePhoto() {
-        qrScanner?.pauseFor(1200L)
-        playShutterFeedback()
+        val isFlashOnShot = hasFlash && flashMode == FLASH_ON
+        qrScanner?.pauseFor(if (isFlashOnShot) 2500L else 1200L)
+        if (!isFlashOnShot) {
+            playShutterFeedback()
+        }
         cameraHandler?.post {
             val device = cameraDevice ?: return@post
             val session = captureSession ?: return@post
             val reader = photoReader ?: return@post
             val handler = cameraHandler ?: return@post
 
-            if (hasFlash && flashMode == FLASH_ON) {
+            if (isFlashOnShot) {
+                if (flashState != FlashState.IDLE) return@post
                 val preBuilder = previewRequestBuilder ?: return@post
-                flashPrecapturePending = true
-                flashPrecaptureSawActive = false
+                flashState = FlashState.WAITING_PRECAPTURE_START
+                flashTriggerFrameNumber = -1L
                 handler.removeCallbacks(flashPrecaptureTimeoutRunnable)
-                handler.postDelayed(flashPrecaptureTimeoutRunnable, 650L)
+                handler.postDelayed(flashPrecaptureTimeoutRunnable, 1800L)
                 preBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
                 preBuilder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
                 preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
-                runCatching { session.capture(preBuilder.build(), null, handler) }
+                runCatching {
+                    session.capture(preBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureStarted(
+                            session: CameraCaptureSession,
+                            request: CaptureRequest,
+                            timestamp: Long,
+                            frameNumber: Long
+                        ) {
+                            flashTriggerFrameNumber = frameNumber
+                            Log.i(TAG, "FlashPrecapture: started frame=$frameNumber")
+                        }
+                    }, handler)
+                }
                 preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
                 runCatching { session.setRepeatingRequest(preBuilder.build(), repeatingCaptureCallback, handler) }
                 return@post
@@ -1144,7 +1190,24 @@ class MainActivity : AppCompatActivity() {
         val session = captureSession ?: return
         val reader = photoReader ?: return
         val handler = cameraHandler ?: return
+        flashState = FlashState.WAITING_STILL_COMPLETE
+        handler.removeCallbacks(flashStillWatchdogRunnable)
+        handler.postDelayed(flashStillWatchdogRunnable, 2500L)
+        runOnUiThread { playShutterFeedback() }
         executeStillCapture(device, session, reader, handler, withFlash = true)
+    }
+
+    private fun finishFlashCaptureOnCameraThread() {
+        cameraHandler?.removeCallbacks(flashStillWatchdogRunnable)
+        cameraHandler?.removeCallbacks(flashPrecaptureTimeoutRunnable)
+        flashState = FlashState.IDLE
+        flashTriggerFrameNumber = -1L
+        val session = captureSession ?: return
+        val preBuilder = previewRequestBuilder ?: return
+        val handler = cameraHandler ?: return
+        preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL)
+        runCatching { session.capture(preBuilder.build(), null, handler) }
+        preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
         updateRepeatingRequestOnCameraThread()
     }
 
@@ -1161,6 +1224,7 @@ class MainActivity : AppCompatActivity() {
             if (withFlash) {
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
                 set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+                set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
             }
             if (!usingRawCapture) {
                 set(CaptureRequest.JPEG_QUALITY, 95.toByte())
@@ -1168,34 +1232,48 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (usingRawCapture) {
-            session.capture(captureBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(
-                    session: CameraCaptureSession,
-                    request: CaptureRequest,
-                    result: TotalCaptureResult
-                ) {
-                    val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-                    val img = pendingRawImages.remove(ts)
-                    if (img != null) {
-                        submitRaw(img, result)
-                    } else {
-                        pendingRawResults[ts] = result
-                        prunePendingRawMaps()
+        val stillCallback = object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult
+            ) {
+                val expMs = (result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e6
+                Log.i(
+                    TAG,
+                    "StillCaptureCompleted: withFlash=$withFlash flashState=${result.get(CaptureResult.FLASH_STATE)} ae=${result.get(CaptureResult.CONTROL_AE_STATE)} awb=${result.get(CaptureResult.CONTROL_AWB_STATE)} expMs=${String.format(Locale.US, "%.2f", expMs)} iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)}"
+                )
+                if (usingRawCapture) {
+                    val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
+                    if (ts != null) {
+                        val img = pendingRawImages.remove(ts)
+                        if (img != null) {
+                            submitRaw(img, result)
+                        } else {
+                            pendingRawResults[ts] = result
+                            prunePendingRawMaps()
+                        }
                     }
                 }
-
-                override fun onCaptureFailed(
-                    session: CameraCaptureSession,
-                    request: CaptureRequest,
-                    failure: CaptureFailure
-                ) {
-                    prunePendingRawMaps()
+                if (withFlash) {
+                    finishFlashCaptureOnCameraThread()
                 }
-            }, handler)
-        } else {
-            session.capture(captureBuilder.build(), null, handler)
+            }
+
+            override fun onCaptureFailed(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                failure: CaptureFailure
+            ) {
+                Log.w(TAG, "StillCaptureFailed: withFlash=$withFlash reason=${failure.reason}")
+                prunePendingRawMaps()
+                if (withFlash) {
+                    finishFlashCaptureOnCameraThread()
+                }
+            }
         }
+
+        session.capture(captureBuilder.build(), stillCallback, handler)
     }
 
     private fun prunePendingRawMaps() {
@@ -1363,7 +1441,8 @@ class MainActivity : AppCompatActivity() {
         tapFocusActive = false
         tapFocusWaitingLock = false
         tapFocusRect = null
-        flashPrecapturePending = false
+        flashState = FlashState.IDLE
+        flashTriggerFrameNumber = -1L
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }
@@ -1580,12 +1659,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateFlashLabel() {
-        val resId = when (flashMode) {
-            FLASH_ON -> R.drawable.ic_flash_on
-            FLASH_TORCH -> R.drawable.ic_flash_torch
-            else -> R.drawable.ic_flash_off
+        val (resId, descResId) = when (flashMode) {
+            FLASH_ON -> R.drawable.ic_flash_on to R.string.flash_on
+            FLASH_TORCH -> R.drawable.ic_flash_torch to R.string.flash_torch
+            else -> R.drawable.ic_flash_off to R.string.flash_off
         }
         flashToggle.setImageResource(resId)
+        flashToggle.contentDescription = getString(descResId)
+        if (flashMode != FLASH_OFF) {
+            flashToggle.setColorFilter(0xFFFFD60A.toInt())
+        } else {
+            flashToggle.clearColorFilter()
+        }
     }
 
     private fun updateShutterStyle(recording: Boolean = recState == RecState.STARTING || recState == RecState.RECORDING) {

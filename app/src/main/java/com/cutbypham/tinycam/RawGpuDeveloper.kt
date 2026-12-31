@@ -55,6 +55,9 @@ class RawGpuDeveloper {
     private var allocRawH = 0
     private var allocOutW = 0
     private var allocOutH = 0
+    private var allocLscW = 0
+    private var allocLscH = 0
+    private var lscDirectBuf: ByteBuffer? = null
     private var readBuf: ByteBuffer? = null
 
     private val quadVerts: FloatBuffer = ByteBuffer.allocateDirect(QUAD.size * 4)
@@ -130,20 +133,29 @@ class RawGpuDeveloper {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTex)
         GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-        if (lscBytes != null && lscW > 0 && lscH > 0) {
-            val lscBuf = ByteBuffer.allocateDirect(lscBytes.size).put(lscBytes).apply { flip() }
-            GLES30.glTexImage2D(
-                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
-                lscW, lscH, 0,
+        val useRealLsc = lscBytes != null && lscW > 0 && lscH > 0
+        val uploadW = if (useRealLsc) lscW else 1
+        val uploadH = if (useRealLsc) lscH else 1
+        val uploadBytes = if (useRealLsc) lscBytes!! else IDENTITY_LSC_BYTES
+        val lscBuf = lscDirectBuf?.takeIf { it.capacity() >= uploadBytes.size }
+            ?: ByteBuffer.allocateDirect(uploadBytes.size).also { lscDirectBuf = it }
+        lscBuf.clear()
+        lscBuf.put(uploadBytes)
+        lscBuf.flip()
+        if (uploadW == allocLscW && uploadH == allocLscH) {
+            GLES30.glTexSubImage2D(
+                GLES30.GL_TEXTURE_2D, 0, 0, 0,
+                uploadW, uploadH,
                 GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, lscBuf
             )
         } else {
-            val idBuf = ByteBuffer.allocateDirect(4).put(byteArrayOf(0, 0, 0, 255.toByte())).apply { flip() }
             GLES30.glTexImage2D(
                 GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA8,
-                1, 1, 0,
-                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, idBuf
+                uploadW, uploadH, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, lscBuf
             )
+            allocLscW = uploadW
+            allocLscH = uploadH
         }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
 
@@ -267,6 +279,9 @@ class RawGpuDeveloper {
         allocRawH = 0
         allocOutW = 0
         allocOutH = 0
+        allocLscW = 0
+        allocLscH = 0
+        lscDirectBuf = null
         readBuf = null
     }
 
@@ -331,6 +346,8 @@ class RawGpuDeveloper {
             allocRawH = 0
             allocOutW = 0
             allocOutH = 0
+            allocLscW = 0
+            allocLscH = 0
         }
         if (outW != allocOutW || outH != allocOutH) {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tempTex)
@@ -435,6 +452,7 @@ class RawGpuDeveloper {
     companion object {
         private const val TAG = "RawGpuDeveloper"
         private val QUAD = floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)
+        private val IDENTITY_LSC_BYTES = byteArrayOf(0, 0, 0, 255.toByte())
 
         private const val VS = """#version 300 es
 layout(location = 0) in vec2 aPos;
@@ -543,13 +561,16 @@ void main() {
     vec3 rawRgb = max(rgb, vec3(0.0));
     rgb = rawRgb * uWbScale;
 
-    // Neutral highlight clip recovery: stops clipped green sensor pixels from turning white LEDs pink/magenta
-    float gClip = smoothstep(0.90, 0.995, rawRgb.g);
+    // Neutral highlight clip recovery (pre-LSC sensor clip detection + post-WB chromaticity guard)
+    vec2 centerLscUv = (vec2(clamp(p, ivec2(0), uRawSize - ivec2(1))) + 0.5) / vec2(uRawSize);
+    float centerLscG = 1.0 + texture(uLscTex, centerLscUv).g * 2.0;
+    float rawGPreLsc = rawRgb.g / max(centerLscG, 1.0);
+    float gClip = smoothstep(0.92, 0.995, rawGPreLsc);
     if (gClip > 0.0) {
-        float targetWhite = max(rgb.g, max(rgb.r, rgb.b));
-        rgb = mix(rgb, vec3(targetWhite), gClip * smoothstep(0.55, 0.95, min(rawRgb.r, rawRgb.b)));
-        rgb.r = mix(rgb.r, min(rgb.r, rgb.g), gClip);
-        rgb.b = mix(rgb.b, min(rgb.b, rgb.g), gClip);
+        float wMax = max(rgb.r, max(rgb.g, rgb.b));
+        float wMin = min(rgb.r, min(rgb.g, rgb.b));
+        float neutralW = smoothstep(0.42, 0.82, wMin / max(wMax, 1e-5));
+        rgb = mix(rgb, vec3(wMax), gClip * neutralW);
     }
 
     // Camera2 Lens Shading Correction already applied in linear Bayer domain inside fetchLin()

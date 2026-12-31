@@ -176,6 +176,35 @@ object DngColorMath {
     }
 
     /**
+     * Estimates factory reference neutral [R/G, 1.0, B/G] for a target illuminant CCT
+     * using SENSOR_COLOR_TRANSFORM1/2. Used as a sanity band and safe fallback for flash shots.
+     */
+    fun estimateReferenceNeutral(
+        chars: CameraCharacteristics,
+        cctKelvin: Float = 5500f
+    ): FloatArray? {
+        val cm1 = colorSpaceTransformToRowMajor(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)) ?: return null
+        val cm2 = colorSpaceTransformToRowMajor(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2)) ?: return null
+        val t1 = illuminantToKelvin(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1)?.toInt())
+        val t2 = illuminantToKelvin(chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt())
+        val (cmLow, cmHigh, tLow, tHigh) = if (t1 <= t2) {
+            arrayOf(cm1, cm2, t1, t2)
+        } else {
+            arrayOf(cm2, cm1, t2, t1)
+        }
+        val gLow = miredWeight(cctKelvin, tLow as Float, tHigh as Float)
+        val cm = lerpMat3(cmHigh as FloatArray, cmLow as FloatArray, gLow)
+        val xyz = if (cctKelvin >= 6200f) {
+            floatArrayOf(0.9505f, 1.0f, 1.0890f) // D65
+        } else {
+            floatArrayOf(0.9568f, 1.0f, 0.9215f) // D55 / Flash
+        }
+        val cam = mulMat3Vec3(cm, xyz)
+        if (cam[0] <= 1e-4f || cam[1] <= 1e-4f || cam[2] <= 1e-4f) return null
+        return floatArrayOf(cam[0] / cam[1], 1.0f, cam[2] / cam[1])
+    }
+
+    /**
      * Exact closed-form two-point white-normalized Michaelis-Menten + quadratic flare solver.
      * Defaults to the audit's bright/ambient mobile preset: x0=0.18, y0=0.15, x1=1.0, y1=1.0, p=1.40, fl=0.010.
      * Returns Pair(m, s).

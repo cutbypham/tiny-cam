@@ -18,6 +18,7 @@ import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
 import java.io.File
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -75,80 +76,108 @@ class HevcUnprocessedRecorder(
         videoTrackIndex = -1
         audioTrackIndex = -1
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/TinyCam")
-                put(MediaStore.Video.Media.DATE_TAKEN, nowMs)
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
-            val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                ?: error("Failed to create MediaStore video entry")
-            outputUri = uri
-            pfd = context.contentResolver.openFileDescriptor(uri, "rw")
-                ?: run {
-                    runCatching { context.contentResolver.delete(uri, null, null) }
-                    outputUri = null
-                    error("Failed to open video file descriptor")
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/TinyCam")
+                    put(MediaStore.Video.Media.DATE_TAKEN, nowMs)
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
-            muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
-                setOrientationHint(((orientationHint % 360) + 360) % 360)
+                val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                    ?: error("Failed to create MediaStore video entry")
+                outputUri = uri
+                pfd = context.contentResolver.openFileDescriptor(uri, "rw")
+                    ?: error("Failed to open video file descriptor")
+                muxer = MediaMuxer(pfd!!.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+                    setOrientationHint(((orientationHint % 360) + 360) % 360)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                    "TinyCam"
+                ).apply { mkdirs() }
+                val outFile = File(dir, name)
+                legacyOutputFile = outFile
+                muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+                    setOrientationHint(((orientationHint % 360) + 360) % 360)
+                }
             }
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
-                "TinyCam"
-            ).apply { mkdirs() }
-            val outFile = File(dir, name)
-            legacyOutputFile = outFile
-            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
-                setOrientationHint(((orientationHint % 360) + 360) % 360)
+
+            // Video encoder: H.265 (HEVC) with explicit BT.709 (1-1-1) tags
+            val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
             }
+            val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            vCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val surface = vCodec.createInputSurface()
+            vCodec.start()
+            videoCodec = vCodec
+            inputSurface = surface
+
+            // Audio encoder: AAC 48kHz mono 192kbps from UNPROCESSED mic (fallback: CAMCORDER)
+            val aFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, 1).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
+            }
+            val aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            aCodec.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            aCodec.start()
+            audioCodec = aCodec
+
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            fixedGain = clampGain(prefs.getFloat(PREF_CALIBRATED_GAIN, DEFAULT_GAIN))
+            speechChunksSeen = 0
+            speechRmsSum = 0.0
+
+            audioRecord = createAudioRecord()
+            audioRecord?.startRecording()
+
+            running.set(true)
+            videoThread = Thread({ drainVideo(vCodec, onError) }, "TinyCam-HEVC").apply { start() }
+            audioThread = Thread({ pumpAudio(aCodec, onError) }, "TinyCam-Audio").apply { start() }
+
+            return surface
+        } catch (t: Throwable) {
+            cleanupPartialStart()
+            throw t
         }
+    }
 
-        // Video encoder: H.265 (HEVC) with explicit BT.709 (1-1-1) tags
-        val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+    private fun cleanupPartialStart() {
+        running.set(false)
+        runCatching { audioRecord?.stop() }
+        runCatching { audioRecord?.release() }
+        runCatching { audioCodec?.stop() }
+        runCatching { audioCodec?.release() }
+        runCatching { videoCodec?.stop() }
+        runCatching { videoCodec?.release() }
+        runCatching { inputSurface?.release() }
+        synchronized(muxerLock) {
+            if (muxerStarted) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            muxerStarted = false
         }
-        val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-        vCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = vCodec.createInputSurface()
-        vCodec.start()
-        videoCodec = vCodec
-        inputSurface = surface
-
-        // Audio encoder: AAC 48kHz mono 192kbps from UNPROCESSED mic (fallback: CAMCORDER)
-        val aFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, 1).apply {
-            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 192_000)
-            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
-        }
-        val aCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        aCodec.configure(aFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        aCodec.start()
-        audioCodec = aCodec
-
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        fixedGain = clampGain(prefs.getFloat(PREF_CALIBRATED_GAIN, DEFAULT_GAIN))
-        speechChunksSeen = 0
-        speechRmsSum = 0.0
-
-        audioRecord = createAudioRecord()
-        audioRecord?.startRecording()
-
-        running.set(true)
-        videoThread = Thread({ drainVideo(vCodec, onError) }, "TinyCam-HEVC").apply { start() }
-        audioThread = Thread({ pumpAudio(aCodec, onError) }, "TinyCam-Audio").apply { start() }
-
-        return surface
+        runCatching { pfd?.close() }
+        outputUri?.let { uri -> runCatching { context.contentResolver.delete(uri, null, null) } }
+        legacyOutputFile?.let { file -> runCatching { file.delete() } }
+        outputUri = null
+        legacyOutputFile = null
+        audioRecord = null
+        audioCodec = null
+        videoCodec = null
+        inputSurface = null
+        muxer = null
+        pfd = null
     }
 
     fun stop(): String {
@@ -331,22 +360,29 @@ class HevcUnprocessedRecorder(
                         pcm[i] = out.toShort()
                     }
 
-                    val inIdx = codec.dequeueInputBuffer(10_000)
-                    if (inIdx >= 0) {
-                        val inBuf = codec.getInputBuffer(inIdx)
-                        if (inBuf != null) {
-                            inBuf.clear()
-                            val shortsToCopy = minOf(inBuf.remaining() / 2, read)
-                            for (i in 0 until shortsToCopy) {
-                                inBuf.putShort(pcm[i])
+                    var offset = 0
+                    while (offset < read && running.get()) {
+                        val inIdx = codec.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val inBuf = codec.getInputBuffer(inIdx)
+                            if (inBuf != null) {
+                                inBuf.order(ByteOrder.LITTLE_ENDIAN)
+                                inBuf.clear()
+                                val shortsToCopy = minOf(inBuf.remaining() / 2, read - offset)
+                                inBuf.asShortBuffer().put(pcm, offset, shortsToCopy)
+                                val ptsUs = (totalSamples * 1_000_000L) / SAMPLE_RATE
+                                totalSamples += shortsToCopy
+                                offset += shortsToCopy
+                                codec.queueInputBuffer(inIdx, 0, shortsToCopy * 2, ptsUs, 0)
+                            } else {
+                                break
                             }
-                            val ptsUs = (totalSamples * 1_000_000L) / SAMPLE_RATE
-                            totalSamples += shortsToCopy
-                            codec.queueInputBuffer(inIdx, 0, shortsToCopy * 2, ptsUs, 0)
                         }
+                        drainAudioOutput(codec, info)
                     }
+                } else {
+                    drainAudioOutput(codec, info)
                 }
-                drainAudioOutput(codec, info)
             }
             val inIdx = codec.dequeueInputBuffer(10_000)
             if (inIdx >= 0) {
