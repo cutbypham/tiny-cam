@@ -5,6 +5,12 @@
   <blockquote><b>1.11 MB.</b> Smaller than one JPEG it takes. #1 smallest FOSS camera (~4x smaller than Open Camera).</blockquote>
 </div>
 
+## Screenshot
+
+<p align="center">
+  <img src="docs/screenshot.jpg" width="240" alt="tiny-cam app screenshot" />
+</p>
+
 ## Why tiny-cam?
 
 - **Real-time 3D LUT pipeline:** tetrahedral `33³` `.cube` LUT on live preview, photos, and video with gentle Camera2 defaults (`-0.3 EV` highlight protection, reduced sharpening/NR where supported).
