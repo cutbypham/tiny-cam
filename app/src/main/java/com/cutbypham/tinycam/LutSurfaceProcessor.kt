@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class LutSurfaceProcessor(
     context: Context,
-    private val lutAssetPath: String
+    private val lutAssetPath: String?
 ) {
     private val appContext = context.applicationContext
     private val glThread = HandlerThread("TinyCam-GL", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
@@ -219,11 +219,13 @@ class LutSurfaceProcessor(
     }
 
     private fun initGl() {
-        val loadedLut = runCatching {
-            CubeLut.fromAsset(appContext, lutAssetPath)
-        }.onFailure {
-            Log.e(TAG, "Failed to load LUT asset", it)
-        }.getOrNull()
+        val loadedLut = lutAssetPath?.let { path ->
+            runCatching {
+                CubeLut.fromAsset(appContext, path)
+            }.onFailure {
+                Log.e(TAG, "Failed to load LUT asset", it)
+            }.getOrNull()
+        }
         lutEnabled = loadedLut != null
 
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)

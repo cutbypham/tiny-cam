@@ -16,6 +16,7 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import java.io.File
 import java.nio.ByteOrder
@@ -27,12 +28,11 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Tiny custom H.265 (HEVC) + UNPROCESSED mic AAC MediaCodec/MediaMuxer recorder.
  * Writes explicit BT.709 (1-1-1) color metadata so exports match DaVinci Resolve and YouTube.
  */
-class HevcUnprocessedRecorder(
+class HevcSdrRecorder(
     private val context: Context,
-    private val width: Int,
-    private val height: Int,
+    private val outputSizeCandidates: List<Size>,
     private val fps: Int = 30,
-    private val bitrate: Int = 35_000_000,
+    private val fallbackBitrate: Int = 35_000_000,
     private val orientationHint: Int = 90
 ) {
     private val running = AtomicBoolean(false)
@@ -62,6 +62,10 @@ class HevcUnprocessedRecorder(
     private var audioThread: Thread? = null
 
     var inputSurface: Surface? = null
+        private set
+    var outputWidth: Int = 0
+        private set
+    var outputHeight: Int = 0
         private set
     var outputDisplayName: String = ""
         private set
@@ -106,20 +110,58 @@ class HevcUnprocessedRecorder(
                 }
             }
 
-            // Video encoder: H.265 (HEVC) with explicit BT.709 (1-1-1) tags
-            val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            val codecMime = MediaFormat.MIMETYPE_VIDEO_HEVC
+            val codecLabel = "HEVC"
+            val sizes = outputSizeCandidates.distinctBy { "${it.width}x${it.height}" }
+                .ifEmpty { listOf(Size(1440, 1920)) }
+            logEncoderSizeAudit(sizes, fps)
+
+            var configuredCodec: MediaCodec? = null
+            var configuredSurface: Surface? = null
+            var lastVideoConfigureError: Throwable? = null
+            for (size in sizes) {
+                val candidateCodec = MediaCodec.createEncoderByType(codecMime)
+                var candidateSurface: Surface? = null
+                val videoCapabilities = runCatching {
+                    candidateCodec.codecInfo.getCapabilitiesForType(codecMime).videoCapabilities
+                }.getOrNull()
+                val maximumBitrate = videoCapabilities?.bitrateRange?.upper ?: fallbackBitrate
+                val sizeRateSupported = runCatching {
+                    videoCapabilities?.areSizeAndRateSupported(size.width, size.height, fps.toDouble())
+                }.getOrNull()
+                Log.i(
+                    TAG,
+                    "$codecLabel encoder=${candidateCodec.codecInfo.name} maxBitrate=$maximumBitrate candidate=${size.width}x${size.height} fps=$fps sizeRateSupported=$sizeRateSupported"
+                )
+                try {
+                    val vFormat = MediaFormat.createVideoFormat(codecMime, size.width, size.height).apply {
+                        setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                        setInteger(MediaFormat.KEY_BIT_RATE, maximumBitrate)
+                        setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                        setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                        setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                        setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                        setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                    }
+                    candidateCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    candidateSurface = candidateCodec.createInputSurface()
+                    candidateCodec.start()
+                    configuredCodec = candidateCodec
+                    configuredSurface = candidateSurface
+                    outputWidth = size.width
+                    outputHeight = size.height
+                    Log.i(TAG, "$codecLabel selected output=${size.width}x${size.height} fps=$fps bitrate=$maximumBitrate")
+                    break
+                } catch (t: Throwable) {
+                    Log.w(TAG, "$codecLabel candidate rejected size=${size.width}x${size.height} fps=$fps", t)
+                    lastVideoConfigureError = t
+                    runCatching { candidateSurface?.release() }
+                    runCatching { candidateCodec.stop() }
+                    runCatching { candidateCodec.release() }
+                }
             }
-            val vCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-            vCodec.configure(vFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val surface = vCodec.createInputSurface()
-            vCodec.start()
+            val vCodec = configuredCodec ?: throw (lastVideoConfigureError ?: IllegalStateException("No $codecLabel output size configured"))
+            val surface = configuredSurface ?: error("HEVC encoder did not return an input surface")
             videoCodec = vCodec
             inputSurface = surface
 
@@ -150,6 +192,34 @@ class HevcUnprocessedRecorder(
         } catch (t: Throwable) {
             cleanupPartialStart()
             throw t
+        }
+    }
+
+    private fun logEncoderSizeAudit(sizes: List<Size>, fps: Int) {
+        val mimeTypes = listOf(MediaFormat.MIMETYPE_VIDEO_AVC, MediaFormat.MIMETYPE_VIDEO_HEVC)
+        for (mime in mimeTypes) {
+            val label = if (mime == MediaFormat.MIMETYPE_VIDEO_AVC) "H264" else "HEVC"
+            val codec = runCatching { MediaCodec.createEncoderByType(mime) }.getOrNull()
+            if (codec == null) {
+                Log.w(TAG, "$label encoder unavailable")
+                continue
+            }
+            try {
+                val caps = runCatching { codec.codecInfo.getCapabilitiesForType(mime).videoCapabilities }.getOrNull()
+                val maximumBitrate = caps?.bitrateRange?.upper ?: -1
+                val checks = sizes.joinToString { size ->
+                    val portraitSupported = runCatching {
+                        caps?.areSizeAndRateSupported(size.width, size.height, fps.toDouble())
+                    }.getOrNull()
+                    val landscapeSupported = runCatching {
+                        caps?.areSizeAndRateSupported(size.height, size.width, fps.toDouble())
+                    }.getOrNull()
+                    "${size.width}x${size.height}:$portraitSupported,${size.height}x${size.width}:$landscapeSupported"
+                }
+                Log.i(TAG, "$label encoder audit codec=${codec.codecInfo.name} maxBitrate=$maximumBitrate fps=$fps sizes=[$checks]")
+            } finally {
+                runCatching { codec.release() }
+            }
         }
     }
 
@@ -295,6 +365,7 @@ class HevcUnprocessedRecorder(
                     synchronized(muxerLock) {
                         if (videoTrackIndex < 0) {
                             val outFmt = backfillColrFormat(codec.outputFormat)
+                            Log.i(TAG, "Video encoder output format=$outFmt")
                             videoTrackIndex = muxer?.addTrack(outFmt) ?: -1
                             tryStartMuxerLocked()
                         }
@@ -491,7 +562,7 @@ class HevcUnprocessedRecorder(
     }
 
     companion object {
-        private const val TAG = "HevcUnprocessedRecorder"
+        private const val TAG = "HevcSdrRecorder"
         private const val SAMPLE_RATE = 48_000
         private const val PREFS_NAME = "tinycam_prefs"
         private const val PREF_CALIBRATED_GAIN = "calibrated_gain"

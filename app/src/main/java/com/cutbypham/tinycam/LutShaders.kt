@@ -121,12 +121,6 @@ void main() {
     vec3 lutIn = (uBoundedLogInput > 0.5) ? linearToSrgb(boundedLog45ToLinear(src)) : src;
     vec3 outColor = (uLutEnabled > 0.5) ? sampleLut3DTetrahedral(lutIn) : lutIn;
 
-    // Always-on neon-green focus peaking via screen-space derivatives (0 extra OES taps)
-    float l = dot(lutIn, vec3(0.2126, 0.7152, 0.0722));
-    float edge = abs(dFdx(l)) + abs(dFdy(l));
-    if (edge > 0.14) {
-        outColor = mix(outColor, vec3(0.0, 1.0, 0.40), smoothstep(0.14, 0.28, edge));
-    }
     fragColor = vec4(outColor, 1.0);
 }
 """
@@ -151,7 +145,7 @@ void main() {
     vec3 src = texture(uCameraTex, vTexCoord).rgb;
     vec3 lutIn = (uBoundedLogInput > 0.5) ? linearToSrgb(boundedLog45ToLinear(src)) : src;
     vec3 srgbOut = (uLutEnabled > 0.5) ? sampleLut3DTetrahedral(lutIn) : lutIn;
-    // Match SurfaceFlinger's kRec2020 / SMPTE_170M decode for COLOR_TRANSFER_SDR_VIDEO, then TPDF dither
+    // Convert the sRGB-encoded camera/JPEG look to the BT.709 SDR video transfer before limited-range encoding.
     vec3 videoOut = linearToSmpte170m(srgbToLinear(srgbOut));
     fragColor = vec4(dither8BitTpdf(videoOut, gl_FragCoord.xy, uFrameIdx), 1.0);
 }

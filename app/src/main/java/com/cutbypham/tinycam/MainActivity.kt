@@ -4,9 +4,11 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -21,14 +23,16 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
-import android.media.Image
 import android.media.ImageReader
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.provider.MediaStore
 import android.util.Log
 import android.util.Range
 import android.util.Size
@@ -54,8 +58,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.File
+import java.text.SimpleDateFormat
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -94,13 +99,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var shutterButton: View
     private lateinit var qrPill: TextView
     private lateinit var statusText: TextView
-    private lateinit var rawQueueBadge: TextView
 
     private lateinit var cameraManager: CameraManager
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private val recorderExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "TinyCam-RecCtrl")
+    }
+    private val photoSaveExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "TinyCam-JPEG-IO")
     }
 
     // Camera2 thread-owned state
@@ -111,16 +118,24 @@ class MainActivity : AppCompatActivity() {
     private var cameraCharacteristics: CameraCharacteristics? = null
     private var cameraInputSurface: Surface? = null
     private var photoReader: ImageReader? = null
-    private var usingRawCapture = false
     private var streamSize = Size(1920, 1440)
     private var sensorOrientation = 90
     private var fixedVideoFpsRange: Range<Int>? = null
+    private var videoCameraSizeCandidates: List<Size> = emptyList()
+    private var activeVideoCameraSizeCandidates: List<Size> = emptyList()
     private var defaultPhotoFpsRange: Range<Int>? = null
     private var tapFocusActive = false
     private var tapFocusWaitingLock = false
     private var tapFocusRect: MeteringRectangle? = null
     private var flashState = FlashState.IDLE
     private var flashTriggerFrameNumber: Long = -1L
+    private var edgeOffSupported = false
+    private var noiseReductionOffSupported = false
+    private var lastLoggedProcessingVideoMode: Boolean? = null
+    @Volatile private var flashCaptureUsesHardware = false
+    @Volatile private var screenFlashCapturePending = false
+    private var screenFlashView: View? = null
+    private var previousScreenBrightness: Float? = null
 
     // Shared UI/Camera volatile state
     @Volatile private var isActivityResumed = false
@@ -132,6 +147,7 @@ class MainActivity : AppCompatActivity() {
     private var ultraWideLabel = "0.6x"
     private var activePhysicalCameraId: String? = null
     @Volatile private var isVideoMode = false
+    @Volatile private var selectedVideoFps = 30
     @Volatile private var lockDaylightWb = false
     @Volatile private var flashMode = FLASH_OFF
     @Volatile private var hasFlash = false
@@ -152,8 +168,7 @@ class MainActivity : AppCompatActivity() {
     private var orientationListener: OrientationEventListener? = null
     private var recState = RecState.IDLE
     private var stopAfterStart = false
-    private var activeRecorder: HevcUnprocessedRecorder? = null
-    private var rawPipeline: RawToJpegPipeline? = null
+    private var activeRecorder: HevcSdrRecorder? = null
     private var qrScanner: QrScannerHelper? = null
     private var activeQrText: String? = null
     private var lutProcessor: LutSurfaceProcessor? = null
@@ -217,6 +232,13 @@ class MainActivity : AppCompatActivity() {
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
+            if (lastLoggedProcessingVideoMode != isVideoMode) {
+                lastLoggedProcessingVideoMode = isVideoMode
+                Log.i(
+                    TAG,
+                    "Camera2 ISP modes actual mode=${if (isVideoMode) "video" else "photo"} edge=${result.get(CaptureResult.EDGE_MODE)} noiseReduction=${result.get(CaptureResult.NOISE_REDUCTION_MODE)}"
+                )
+            }
             result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { d ->
                 if (d >= 0f) lastAfFocusDistance = d
             }
@@ -264,10 +286,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Match RAW Image timestamps with TotalCaptureResult metadata
-    private val pendingRawResults = ConcurrentHashMap<Long, TotalCaptureResult>()
-    private val pendingRawImages = ConcurrentHashMap<Long, Image>()
-
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
@@ -313,7 +331,6 @@ class MainActivity : AppCompatActivity() {
         shutterButton = findViewById(R.id.shutterButton)
         qrPill = findViewById(R.id.qrPill)
         statusText = findViewById(R.id.statusText)
-        rawQueueBadge = findViewById(R.id.rawQueueBadge)
 
         applyWindowInsets()
 
@@ -403,7 +420,9 @@ class MainActivity : AppCompatActivity() {
         flashToggle.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             flashMode = if (isVideoMode) {
-                if (flashMode == FLASH_TORCH) FLASH_OFF else FLASH_TORCH
+                if (!hasFlash) FLASH_OFF else if (flashMode == FLASH_TORCH) FLASH_OFF else FLASH_TORCH
+            } else if (!hasFlash && activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+                if (flashMode == FLASH_ON) FLASH_OFF else FLASH_ON
             } else {
                 (flashMode + 1) % 3
             }
@@ -456,23 +475,8 @@ class MainActivity : AppCompatActivity() {
         lockDaylightWb = prefs.getBoolean(KEY_LOCK_DAYLIGHT_WB, false)
         wbToggle.setText(if (lockDaylightWb) R.string.wb_daylight else R.string.wb_auto)
 
-        // LUT loads asynchronously on TinyCam-GL thread (zero UI-thread I/O)
-        lutProcessor = LutSurfaceProcessor(this, "luts/cbp_natural_android_srgb_33.cube")
-
-        rawPipeline = RawToJpegPipeline(
-            context = this,
-            onQueueChanged = { pending ->
-                runOnUiThread {
-                    if (pending > 0) {
-                        rawQueueBadge.text = "RAW $pending"
-                        rawQueueBadge.visibility = View.VISIBLE
-                    } else {
-                        rawQueueBadge.visibility = View.GONE
-                    }
-                }
-            },
-            onSaved = { _ -> }
-        ).also { it.resumePending() }
+        // Use the camera's neutral ISP output; no uncalibrated creative LUT is applied.
+        lutProcessor = LutSurfaceProcessor(this, null)
 
         wbToggle.setOnClickListener {
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -486,6 +490,7 @@ class MainActivity : AppCompatActivity() {
             if (recState != RecState.IDLE || !isVideoMode) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             isVideoMode = false
+            updateFlashControlVisibility()
             updateModePill()
             updateShutterStyle(recording = false)
             cameraHandler?.post {
@@ -499,6 +504,7 @@ class MainActivity : AppCompatActivity() {
             if (recState != RecState.IDLE || isVideoMode) return@setOnClickListener
             it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             isVideoMode = true
+            updateFlashControlVisibility()
             if (flashMode == FLASH_ON) {
                 flashMode = FLASH_OFF
                 updateFlashLabel()
@@ -524,6 +530,9 @@ class MainActivity : AppCompatActivity() {
             } else {
                 CameraCharacteristics.LENS_FACING_BACK
             }
+            flashMode = FLASH_OFF
+            updateFlashControlVisibility()
+            updateFlashLabel()
             updateLensToggleUi()
             val h = cameraHandler ?: return@setOnClickListener
             h.post {
@@ -724,6 +733,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         isActivityResumed = false
+        restoreScreenFlash()
         if (flashMode == FLASH_TORCH) {
             flashMode = FLASH_OFF
             updateFlashLabel()
@@ -733,18 +743,18 @@ class MainActivity : AppCompatActivity() {
         orientationListener?.disable()
         stopVideoRecording()
         closeCameraAndStopThread()
-        rawPipeline?.trimIdleResources()
         super.onPause()
     }
 
     override fun onDestroy() {
+        restoreScreenFlash()
         qrScanner?.release()
         qrScanner = null
         stopVideoRecording()
         recorderExecutor.shutdown()
         runCatching { recorderExecutor.awaitTermination(3, TimeUnit.SECONDS) }
-        rawPipeline?.shutdown()
-        rawPipeline = null
+        photoSaveExecutor.shutdown()
+        runCatching { photoSaveExecutor.awaitTermination(5, TimeUnit.SECONDS) }
         lutProcessor?.release()
         lutProcessor = null
         super.onDestroy()
@@ -809,6 +819,15 @@ class MainActivity : AppCompatActivity() {
         val chars = cameraManager.getCameraCharacteristics(physId ?: cameraId)
         Log.i(TAG, "Opening cameraId=$cameraId physicalId=${physId ?: "none"} ultraWide=$useUltraWide")
         cameraCharacteristics = chars
+        val availableEdgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        val availableNoiseModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+        edgeOffSupported = availableEdgeModes?.contains(CaptureRequest.EDGE_MODE_OFF) == true
+        noiseReductionOffSupported = availableNoiseModes?.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF) == true
+        lastLoggedProcessingVideoMode = null
+        Log.i(
+            TAG,
+            "Camera2 ISP modes available edge=${availableEdgeModes?.contentToString() ?: "unknown"} noiseReduction=${availableNoiseModes?.contentToString() ?: "unknown"} requestedOff edge=$edgeOffSupported noiseReduction=$noiseReductionOffSupported"
+        )
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         minFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         isManualFocus = false
@@ -820,7 +839,15 @@ class MainActivity : AppCompatActivity() {
         flashTriggerFrameNumber = -1L
 
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-        fixedVideoFpsRange = fpsRanges?.firstOrNull { it.lower == 30 && it.upper == 30 }
+            ?.filter { it.lower == it.upper }
+            ?.distinctBy { it.upper }
+            ?.sortedBy { it.upper }
+            .orEmpty()
+        selectedVideoFps = fpsRanges.firstOrNull { it.upper == 30 }?.upper
+            ?: fpsRanges.maxOfOrNull { it.upper }
+            ?: 30
+        fixedVideoFpsRange = fpsRanges.firstOrNull { it.upper == selectedVideoFps }
+        Log.i(TAG, "Camera2 fixed video fps options=${fpsRanges.joinToString { it.upper.toString() }} selected=$selectedVideoFps")
 
         maxZoomRatio = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 4.0f)
             .coerceIn(1.0f, 6.0f)
@@ -835,8 +862,8 @@ class MainActivity : AppCompatActivity() {
             zoomSeek.progress = 0
             zoomBadge.text = if (useUltraWide) ultraWideLabel else "1.0x"
             updateLensToggleUi()
-            flashToggle.visibility = if (hasFlash) View.VISIBLE else View.GONE
-            if (!hasFlash) flashMode = FLASH_OFF
+            updateFlashControlVisibility()
+            if (!hasFlash && activeLensFacing != CameraCharacteristics.LENS_FACING_FRONT) flashMode = FLASH_OFF
             updateFlashLabel()
         }
 
@@ -848,35 +875,32 @@ class MainActivity : AppCompatActivity() {
             isOpeningCamera = false
             return
         }
-        streamSize = chooseOpenGateVideoSize(stSizes)
-
-        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
-        val supportsRaw = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
-        val rawSizes = if (supportsRaw) map.getOutputSizes(ImageFormat.RAW_SENSOR) else null
-        usingRawCapture = !rawSizes.isNullOrEmpty()
+        videoCameraSizeCandidates = chooseOpenGateVideoSizes(stSizes, map, selectedVideoFps)
+        if (videoCameraSizeCandidates.isEmpty()) {
+            videoCameraSizeCandidates = listOf(chooseOpenGateVideoSize(stSizes))
+        }
+        activeVideoCameraSizeCandidates = videoCameraSizeCandidates
+        streamSize = videoCameraSizeCandidates.first()
+        Log.i(
+            TAG,
+            "Camera2 4:3 video input candidates at ${selectedVideoFps}fps=${videoCameraSizeCandidates.joinToString { "${it.width}x${it.height}" }}"
+        )
 
         photoReader?.close()
-        photoReader = if (usingRawCapture) {
-            val rawSize = rawSizes!!.maxByOrNull { it.width * it.height }!!
-            ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 4).apply {
-                setOnImageAvailableListener({ reader ->
-                    val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
-                    onRawImageReady(img)
-                }, handler)
-            }
-        } else {
-            val jpegSizes = map.getOutputSizes(ImageFormat.JPEG) ?: arrayOf(Size(1920, 1440))
-            val bestJpeg = chooseBest4x3Size(jpegSizes)
-            ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 2).apply {
-                setOnImageAvailableListener({ reader ->
-                    val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
-                    val buf = img.planes[0].buffer
-                    val bytes = ByteArray(buf.remaining())
-                    buf.get(bytes)
-                    img.close()
-                    rawPipeline?.saveJpegBytes(bytes)
-                }, handler)
-            }
+        val jpegSizes = map.getOutputSizes(ImageFormat.JPEG) ?: arrayOf(Size(1920, 1440))
+        val bestJpeg = chooseBest4x3Size(jpegSizes)
+        Log.i(TAG, "Using HAL JPEG still stream ${bestJpeg.width}x${bestJpeg.height} camera=$cameraId")
+        photoReader = ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 3).apply {
+            setOnImageAvailableListener({ reader ->
+                val image = reader.acquireNextImage() ?: return@setOnImageAvailableListener
+                val bytes = try {
+                    val buffer = image.planes[0].buffer
+                    ByteArray(buffer.remaining()).also { buffer.get(it) }
+                } finally {
+                    image.close()
+                }
+                saveCameraJpeg(bytes)
+            }, handler)
         }
 
         runCatching {
@@ -915,16 +939,6 @@ class MainActivity : AppCompatActivity() {
         val reader = photoReader ?: return
         val handler = cameraHandler ?: return
 
-        val inSurface = processor.createCameraInputSurface(streamSize.width, streamSize.height)
-        cameraInputSurface = inSurface
-
-        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-            addTarget(inSurface)
-            defaultPhotoFpsRange = get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
-            applyCommonParams(this)
-        }
-        previewRequestBuilder = builder
-
         val sessionCallback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
                 if (!isActivityResumed || cameraDevice == null) {
@@ -941,7 +955,68 @@ class MainActivity : AppCompatActivity() {
         }
 
         val physId = activePhysicalCameraId
-        if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val candidates = videoCameraSizeCandidates.ifEmpty { listOf(streamSize) }
+        var selectedSurface: Surface? = null
+        var selectedSessionConfig: SessionConfiguration? = null
+        var selectedIndex = 0
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            for ((index, candidate) in candidates.withIndex()) {
+                val candidateSurface = processor.createCameraInputSurface(candidate.width, candidate.height)
+                val outConfigs = if (physId != null) {
+                    listOf(
+                        OutputConfiguration(candidateSurface).apply { setPhysicalCameraId(physId) },
+                        OutputConfiguration(reader.surface).apply { setPhysicalCameraId(physId) }
+                    )
+                } else {
+                    listOf(OutputConfiguration(candidateSurface), OutputConfiguration(reader.surface))
+                }
+                val sessionConfig = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    outConfigs,
+                    { r -> handler.post(r) },
+                    sessionCallback
+                )
+                val supported = runCatching { device.isSessionConfigurationSupported(sessionConfig) }
+                    .getOrDefault(false)
+                Log.i(TAG, "Camera2 4:3 session candidate=${candidate.width}x${candidate.height} supported=$supported")
+                if (supported || index == candidates.lastIndex) {
+                    selectedSurface = candidateSurface
+                    selectedSessionConfig = sessionConfig
+                    selectedIndex = index
+                    streamSize = candidate
+                    break
+                }
+            }
+        } else {
+            val legacySize = candidates.firstOrNull { it.width == 1920 && it.height == 1440 }
+                ?: candidates.first()
+            selectedIndex = candidates.indexOf(legacySize).coerceAtLeast(0)
+            streamSize = legacySize
+            selectedSurface = processor.createCameraInputSurface(legacySize.width, legacySize.height)
+        }
+
+        val inSurface = selectedSurface ?: run {
+            Log.e(TAG, "No Camera2 input surface selected for 4:3 video")
+            return
+        }
+        activeVideoCameraSizeCandidates = candidates.drop(selectedIndex).ifEmpty { listOf(streamSize) }
+        cameraInputSurface = inSurface
+        Log.i(
+            TAG,
+            "Camera2 4:3 session selected=${streamSize.width}x${streamSize.height} fps=$selectedVideoFps"
+        )
+
+        val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(inSurface)
+            defaultPhotoFpsRange = get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
+            applyCommonParams(this)
+        }
+        previewRequestBuilder = builder
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && selectedSessionConfig != null) {
+            device.createCaptureSession(selectedSessionConfig)
+        } else if (physId != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val outConfigs = listOf(
                 OutputConfiguration(inSurface).apply { setPhysicalCameraId(physId) },
                 OutputConfiguration(reader.surface).apply { setPhysicalCameraId(physId) }
@@ -988,14 +1063,16 @@ class MainActivity : AppCompatActivity() {
             if (lockDaylightWb) CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
             else CaptureRequest.CONTROL_AWB_MODE_AUTO
         )
-        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+        if (edgeOffSupported) builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+        if (noiseReductionOffSupported) {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+        }
 
         // Note: Custom TONEMAP_MODE_CONTRAST_CURVE crashes MediaTek libcam.isptuning.so
         // (stack overflow in GgmMgr::array_to_GMA) on mt6781/vivo V2116, so keep default ISP curve.
         lutProcessor?.setBoundedLogInput(false)
 
-        // Lock CFR 30fps in Video mode for clean DaVinci Resolve timelines
+        // Lock the selected fixed frame rate in Video mode for clean edit timelines.
         if (isVideoMode && fixedVideoFpsRange != null) {
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fixedVideoFpsRange)
         } else if (defaultPhotoFpsRange != null) {
@@ -1142,7 +1219,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun takePhoto() {
-        val isFlashOnShot = hasFlash && flashMode == FLASH_ON
+        val screenFlashShot = activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT &&
+            !hasFlash && flashMode == FLASH_ON && !isVideoMode
+        val isFlashOnShot = flashMode == FLASH_ON && (hasFlash || screenFlashShot)
         qrScanner?.pauseFor(if (isFlashOnShot) 2500L else 1200L)
         if (!isFlashOnShot) {
             playShutterFeedback()
@@ -1155,29 +1234,20 @@ class MainActivity : AppCompatActivity() {
 
             if (isFlashOnShot) {
                 if (flashState != FlashState.IDLE) return@post
-                val preBuilder = previewRequestBuilder ?: return@post
                 flashState = FlashState.WAITING_PRECAPTURE_START
+                flashCaptureUsesHardware = hasFlash
+                screenFlashCapturePending = screenFlashShot
                 flashTriggerFrameNumber = -1L
-                handler.removeCallbacks(flashPrecaptureTimeoutRunnable)
-                handler.postDelayed(flashPrecaptureTimeoutRunnable, 1800L)
-                preBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)
-                preBuilder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-                preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
-                runCatching {
-                    session.capture(preBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
-                        override fun onCaptureStarted(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            timestamp: Long,
-                            frameNumber: Long
-                        ) {
-                            flashTriggerFrameNumber = frameNumber
-                            Log.i(TAG, "FlashPrecapture: started frame=$frameNumber")
-                        }
-                    }, handler)
+                if (screenFlashShot) {
+                    runOnUiThread {
+                        showScreenFlash()
+                        uiHandler.postDelayed({
+                            cameraHandler?.post { beginFlashPrecaptureOnCameraThread(useHardwareFlash = false) }
+                        }, SCREEN_FLASH_SETTLE_MS)
+                    }
+                } else {
+                    beginFlashPrecaptureOnCameraThread(useHardwareFlash = true)
                 }
-                preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
-                runCatching { session.setRepeatingRequest(preBuilder.build(), repeatingCaptureCallback, handler) }
                 return@post
             }
 
@@ -1185,16 +1255,93 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun beginFlashPrecaptureOnCameraThread(useHardwareFlash: Boolean) {
+        if (flashState != FlashState.WAITING_PRECAPTURE_START) return
+        val session = captureSession ?: run { finishFlashCaptureOnCameraThread(); return }
+        val preBuilder = previewRequestBuilder ?: run { finishFlashCaptureOnCameraThread(); return }
+        val handler = cameraHandler ?: run { finishFlashCaptureOnCameraThread(); return }
+        handler.removeCallbacks(flashPrecaptureTimeoutRunnable)
+        handler.postDelayed(flashPrecaptureTimeoutRunnable, 1800L)
+        preBuilder.set(
+            CaptureRequest.CONTROL_AE_MODE,
+            if (useHardwareFlash) CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH else CaptureRequest.CONTROL_AE_MODE_ON
+        )
+        preBuilder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
+        preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+        runCatching {
+            session.capture(preBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureStarted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    timestamp: Long,
+                    frameNumber: Long
+                ) {
+                    flashTriggerFrameNumber = frameNumber
+                    Log.i(TAG, "FlashPrecapture: started frame=$frameNumber hardware=$useHardwareFlash screen=$screenFlashCapturePending")
+                }
+            }, handler)
+        }.onFailure {
+            Log.w(TAG, "FlashPrecapture: trigger failed; proceeding to still", it)
+            fireFlashStillCaptureOnCameraThread()
+        }
+        preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+        runCatching { session.setRepeatingRequest(preBuilder.build(), repeatingCaptureCallback, handler) }
+    }
+
+    private fun showScreenFlash() {
+        if (previousScreenBrightness == null) {
+            previousScreenBrightness = window.attributes.screenBrightness
+        }
+        val attrs = window.attributes
+        attrs.screenBrightness = 1f
+        window.attributes = attrs
+
+        val decor = window.decorView as? ViewGroup ?: return
+        val overlay = screenFlashView ?: View(this).apply {
+            setBackgroundColor(Color.WHITE)
+            isClickable = true
+            isFocusable = true
+            elevation = 10_000f
+        }.also {
+            screenFlashView = it
+            decor.addView(it, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+        }
+        overlay.setBackgroundColor(Color.WHITE)
+        overlay.visibility = View.VISIBLE
+        overlay.bringToFront()
+        decor.invalidate()
+        Log.i(TAG, "ScreenFlash: display brightness=max white=0xFFFFFFFF")
+    }
+
+    private fun restoreScreenFlash() {
+        val priorBrightness = previousScreenBrightness
+        val overlay = screenFlashView
+        if (priorBrightness == null && overlay == null) return
+        runOnUiThread {
+            previousScreenBrightness?.let { brightness ->
+                val attrs = window.attributes
+                attrs.screenBrightness = brightness
+                window.attributes = attrs
+            }
+            previousScreenBrightness = null
+            (screenFlashView?.parent as? ViewGroup)?.removeView(screenFlashView)
+            screenFlashView = null
+        }
+    }
+
     private fun fireFlashStillCaptureOnCameraThread() {
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        val reader = photoReader ?: return
-        val handler = cameraHandler ?: return
+        val device = cameraDevice ?: run { finishFlashCaptureOnCameraThread(); return }
+        val session = captureSession ?: run { finishFlashCaptureOnCameraThread(); return }
+        val reader = photoReader ?: run { finishFlashCaptureOnCameraThread(); return }
+        val handler = cameraHandler ?: run { finishFlashCaptureOnCameraThread(); return }
         flashState = FlashState.WAITING_STILL_COMPLETE
         handler.removeCallbacks(flashStillWatchdogRunnable)
         handler.postDelayed(flashStillWatchdogRunnable, 2500L)
         runOnUiThread { playShutterFeedback() }
-        executeStillCapture(device, session, reader, handler, withFlash = true)
+        executeStillCapture(device, session, reader, handler, withFlash = flashCaptureUsesHardware)
     }
 
     private fun finishFlashCaptureOnCameraThread() {
@@ -1202,13 +1349,18 @@ class MainActivity : AppCompatActivity() {
         cameraHandler?.removeCallbacks(flashPrecaptureTimeoutRunnable)
         flashState = FlashState.IDLE
         flashTriggerFrameNumber = -1L
-        val session = captureSession ?: return
-        val preBuilder = previewRequestBuilder ?: return
-        val handler = cameraHandler ?: return
-        preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL)
-        runCatching { session.capture(preBuilder.build(), null, handler) }
-        preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
-        updateRepeatingRequestOnCameraThread()
+        val session = captureSession
+        val preBuilder = previewRequestBuilder
+        val handler = cameraHandler
+        if (session != null && preBuilder != null && handler != null) {
+            preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL)
+            runCatching { session.capture(preBuilder.build(), null, handler) }
+            preBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
+            updateRepeatingRequestOnCameraThread()
+        }
+        flashCaptureUsesHardware = false
+        screenFlashCapturePending = false
+        restoreScreenFlash()
     }
 
     private fun executeStillCapture(
@@ -1226,10 +1378,8 @@ class MainActivity : AppCompatActivity() {
                 set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
                 set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE)
             }
-            if (!usingRawCapture) {
-                set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-                set(CaptureRequest.JPEG_ORIENTATION, computeJpegRotation())
-            }
+            set(CaptureRequest.JPEG_QUALITY, 100.toByte())
+            set(CaptureRequest.JPEG_ORIENTATION, computeJpegRotation())
         }
 
         val stillCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -1241,21 +1391,9 @@ class MainActivity : AppCompatActivity() {
                 val expMs = (result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e6
                 Log.i(
                     TAG,
-                    "StillCaptureCompleted: withFlash=$withFlash flashState=${result.get(CaptureResult.FLASH_STATE)} ae=${result.get(CaptureResult.CONTROL_AE_STATE)} awb=${result.get(CaptureResult.CONTROL_AWB_STATE)} expMs=${String.format(Locale.US, "%.2f", expMs)} iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)}"
+                    "StillCaptureCompleted: withFlash=$withFlash screenFlash=$screenFlashCapturePending flashState=${result.get(CaptureResult.FLASH_STATE)} ae=${result.get(CaptureResult.CONTROL_AE_STATE)} awb=${result.get(CaptureResult.CONTROL_AWB_STATE)} edge=${result.get(CaptureResult.EDGE_MODE)} noiseReduction=${result.get(CaptureResult.NOISE_REDUCTION_MODE)} expMs=${String.format(Locale.US, "%.2f", expMs)} iso=${result.get(CaptureResult.SENSOR_SENSITIVITY)}"
                 )
-                if (usingRawCapture) {
-                    val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
-                    if (ts != null) {
-                        val img = pendingRawImages.remove(ts)
-                        if (img != null) {
-                            submitRaw(img, result)
-                        } else {
-                            pendingRawResults[ts] = result
-                            prunePendingRawMaps()
-                        }
-                    }
-                }
-                if (withFlash) {
+                if (flashState == FlashState.WAITING_STILL_COMPLETE) {
                     finishFlashCaptureOnCameraThread()
                 }
             }
@@ -1266,44 +1404,66 @@ class MainActivity : AppCompatActivity() {
                 failure: CaptureFailure
             ) {
                 Log.w(TAG, "StillCaptureFailed: withFlash=$withFlash reason=${failure.reason}")
-                prunePendingRawMaps()
-                if (withFlash) {
+                if (flashState == FlashState.WAITING_STILL_COMPLETE) {
                     finishFlashCaptureOnCameraThread()
                 }
             }
         }
 
-        session.capture(captureBuilder.build(), stillCallback, handler)
+        runCatching { session.capture(captureBuilder.build(), stillCallback, handler) }
+            .onFailure {
+                Log.e(TAG, "StillCaptureSubmitFailed: withFlash=$withFlash", it)
+                if (flashState == FlashState.WAITING_STILL_COMPLETE) finishFlashCaptureOnCameraThread()
+            }
     }
 
-    private fun prunePendingRawMaps() {
-        if (pendingRawImages.size > 2) {
-            val oldest = pendingRawImages.keys.minOrNull()
-            if (oldest != null) {
-                runCatching { pendingRawImages.remove(oldest)?.close() }
+    private fun saveCameraJpeg(bytes: ByteArray) {
+        photoSaveExecutor.execute {
+            val name = "TC_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(System.currentTimeMillis())}.jpg"
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                        put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/TinyCam")
+                        put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: error("Failed to create Camera JPEG MediaStore entry")
+                    try {
+                        val output = contentResolver.openOutputStream(uri) ?: error("Failed to open Camera JPEG output")
+                        output.use { it.write(bytes) }
+                        contentResolver.update(
+                            uri,
+                            ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
+                            null,
+                            null
+                        )
+                    } catch (t: Throwable) {
+                        contentResolver.delete(uri, null, null)
+                        throw t
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                        "TinyCam"
+                    ).apply { mkdirs() }
+                    val outputFile = File(dir, name)
+                    outputFile.writeBytes(bytes)
+                    MediaScannerConnection.scanFile(
+                        this,
+                        arrayOf(outputFile.absolutePath),
+                        arrayOf("image/jpeg"),
+                        null
+                    )
+                }
+                Log.i(TAG, "Saved HAL JPEG $name (${bytes.size} bytes)")
+            }.onFailure {
+                Log.e(TAG, "Camera JPEG save failed", it)
             }
         }
-        if (pendingRawResults.size > 2) {
-            val oldest = pendingRawResults.keys.minOrNull()
-            if (oldest != null) pendingRawResults.remove(oldest)
-        }
-    }
-
-    private fun onRawImageReady(image: Image) {
-        val ts = image.timestamp
-        val result = pendingRawResults.remove(ts)
-        if (result != null) {
-            submitRaw(image, result)
-        } else {
-            pendingRawImages[ts] = image
-            prunePendingRawMaps()
-        }
-    }
-
-    private fun submitRaw(image: Image, result: TotalCaptureResult) {
-        val chars = cameraCharacteristics ?: run { image.close(); return }
-        val rot = computeJpegRotation()
-        rawPipeline?.submit(image, chars, result, rot, zoomRatio)
     }
 
     private fun toggleVideo() {
@@ -1331,20 +1491,22 @@ class MainActivity : AppCompatActivity() {
         recBorder.animate().alpha(1f).setDuration(140).setInterpolator(DecelerateInterpolator()).start()
 
         val isPortraitSensor = (sensorOrientation == 90 || sensorOrientation == 270)
-        val w = if (isPortraitSensor) 1440 else 1920
-        val h = if (isPortraitSensor) 1920 else 1440
         val videoHint = when (deviceOrientationDeg) {
             90 -> 90
             180 -> 180
             270 -> 270
             else -> 0
         }
-        val recorder = HevcUnprocessedRecorder(
+        val outputSizeCandidates = (activeVideoCameraSizeCandidates.ifEmpty { listOf(streamSize) })
+            .map { size ->
+                if (isPortraitSensor) Size(size.height, size.width) else size
+            }
+            .distinctBy { "${it.width}x${it.height}" }
+        val recorder = HevcSdrRecorder(
             context = this,
-            width = w,
-            height = h,
-            fps = 30,
-            bitrate = 35_000_000,
+            outputSizeCandidates = outputSizeCandidates,
+            fps = selectedVideoFps,
+            fallbackBitrate = 35_000_000,
             orientationHint = videoHint
         )
 
@@ -1365,7 +1527,11 @@ class MainActivity : AppCompatActivity() {
                     }
                     return@execute
                 }
-                processor.attachRecordingSurface(encSurface, w, h)
+                processor.attachRecordingSurface(encSurface, recorder.outputWidth, recorder.outputHeight)
+                Log.i(
+                    TAG,
+                    "Video recording started size=${recorder.outputWidth}x${recorder.outputHeight} fps=$selectedVideoFps"
+                )
                 activeRecorder = recorder
                 runOnUiThread {
                     if (stopAfterStart) {
@@ -1443,6 +1609,8 @@ class MainActivity : AppCompatActivity() {
         tapFocusRect = null
         flashState = FlashState.IDLE
         flashTriggerFrameNumber = -1L
+        flashCaptureUsesHardware = false
+        screenFlashCapturePending = false
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }
@@ -1450,9 +1618,6 @@ class MainActivity : AppCompatActivity() {
         runCatching { photoReader?.close() }
         photoReader = null
         cameraInputSurface = null
-        pendingRawImages.values.forEach { runCatching { it.close() } }
-        pendingRawImages.clear()
-        pendingRawResults.clear()
     }
 
     private fun discoverBackLenses() {
@@ -1539,15 +1704,31 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun chooseOpenGateVideoSizes(
+        sizes: Array<Size>,
+        map: android.hardware.camera2.params.StreamConfigurationMap,
+        fps: Int
+    ): List<Size> {
+        val maxFrameDurationNs = 1_000_000_000L / fps.coerceAtLeast(1)
+        return sizes.filter { s ->
+            val ratio = s.width.toDouble() / s.height.toDouble()
+            s.width >= 1920 && s.height >= 1440 && abs(ratio - (4.0 / 3.0)) < 0.03
+        }.filter { s ->
+            val minDurationNs = runCatching {
+                map.getOutputMinFrameDuration(SurfaceTexture::class.java, s)
+            }.getOrDefault(0L)
+            minDurationNs <= 0L || minDurationNs <= maxFrameDurationNs
+        }.distinctBy { "${it.width}x${it.height}" }
+            .sortedByDescending { it.width.toLong() * it.height.toLong() }
+    }
+
     private fun chooseOpenGateVideoSize(sizes: Array<Size>): Size {
         val fourByThree = sizes.filter { s ->
             val ratio = s.width.toDouble() / s.height.toDouble()
             abs(ratio - (4.0 / 3.0)) < 0.03
         }
-        val exact = fourByThree.firstOrNull { it.width == 1920 && it.height == 1440 }
-        if (exact != null) return exact
-        return fourByThree.filter { it.width <= 1920 }.maxByOrNull { it.width * it.height }
-            ?: fourByThree.maxByOrNull { it.width * it.height }
+        return fourByThree.firstOrNull { it.width == 1920 && it.height == 1440 }
+            ?: fourByThree.maxByOrNull { it.width.toLong() * it.height.toLong() }
             ?: Size(1600, 1200)
     }
 
@@ -1673,6 +1854,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateFlashControlVisibility() {
+        val hasScreenFlash = activeLensFacing == CameraCharacteristics.LENS_FACING_FRONT && !isVideoMode
+        flashToggle.visibility = if (hasFlash || hasScreenFlash) View.VISIBLE else View.GONE
+    }
+
     private fun updateShutterStyle(recording: Boolean = recState == RecState.STARTING || recState == RecState.RECORDING) {
         val resId = when {
             recording -> R.drawable.shutter_video_recording
@@ -1690,6 +1876,7 @@ class MainActivity : AppCompatActivity() {
         private const val FLASH_ON = 1
         private const val FLASH_TORCH = 2
         private const val HOLD_RECORD_DELAY_MS = 280L
+        private const val SCREEN_FLASH_SETTLE_MS = 450L
         private const val SEEK_MAX = 500f
         private const val SEEK_MAX_INT = 500
     }
